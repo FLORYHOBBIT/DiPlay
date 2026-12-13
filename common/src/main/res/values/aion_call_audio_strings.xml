@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_aion_call_echo_cancellation">Call echo cancellation</string>
+    <string name="settings_aion_call_echo_cancellation_description">Reduces speaker echo heard by the other person during CarPlay calls. On by default. Changes apply at the next CarPlay connection.</string>
+    <string name="settings_aion_navigation_music">Music volume during navigation</string>
+    <string name="settings_aion_navigation_music_value">%1$d%%</string>
+    <string name="settings_aion_navigation_music_description" formatted="false">Sets the music level while navigation speaks. 50% keeps half the normal music volume; 0% mutes it and 100% leaves it unchanged. Applies immediately. Music returns to its normal volume after the announcement.</string>
+    <string name="settings_aion_auto_phone_disconnect">Turn off Bluetooth calls after CarPlay connects</string>
+    <string name="settings_aion_auto_phone_disconnect_description">Off by default. After confirming CarPlay calls work, enable this to disconnect the selected iPhone from the original Bluetooth call profile once CarPlay is connected. Waits while a call is active. To restore Bluetooth calls after disabling it, turn Sync calls back on in the original car settings.</string>
+</resources>

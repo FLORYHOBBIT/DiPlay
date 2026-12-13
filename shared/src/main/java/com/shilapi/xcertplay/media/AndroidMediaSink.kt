@@ -45,6 +45,8 @@ internal class AudioFocusCoordinator(
     private val enabled: Boolean,
     private val muteMediaOnTransientLoss: Boolean = true,
     private val report: (String) -> Unit = {},
+    private val setTrackVolume: ((AudioTrack, Float) -> Boolean)? = null,
+    private val externalFocusOnly: Boolean = false,
 ) {
     private data class Entry(val channel: AudioChannel, val attributes: AudioAttributes, var appliedVolume: Float = FULL_VOLUME)
 
@@ -61,7 +63,7 @@ internal class AudioFocusCoordinator(
     private fun listenerFor(generation: Long) = AudioManager.OnAudioFocusChangeListener { change ->
         synchronized(this) {
             // Android may have queued callbacks before a request was abandoned or replaced.
-            if (generation != focusGeneration || request == null || active.isEmpty()) {
+            if (closed || generation != focusGeneration || (request == null && !externalFocusOnly) || active.isEmpty()) {
                 // Dropping this silently hides the one window that matters: between a telephony
                 // track closing and media reopening, a head unit that keeps focus looks like
                 // nothing at all. Say the callback arrived and why it was not acted on.
@@ -116,6 +118,10 @@ internal class AudioFocusCoordinator(
     }
 
     private fun refreshRequest() {
+        if (externalFocusOnly) {
+            if (active.isEmpty()) mediaVolume = FULL_VOLUME
+            return
+        }
         val primary = active.values.maxByOrNull { it.channel.focusPriority() }
         if (primary == null) {
             focusGeneration += 1
@@ -155,7 +161,8 @@ internal class AudioFocusCoordinator(
         // Telephony and assistant speech remain audible, and navigation never enters this map.
         // This changes only the renderer's relative gain, never Android's user stream volume.
         if (entry.channel != AudioChannel.MEDIA || entry.appliedVolume == mediaVolume) return
-        val applied = runCatching { track.setStereoVolume(mediaVolume, mediaVolume) == AudioTrack.SUCCESS }.getOrDefault(false)
+        val applied = runCatching { setTrackVolume?.invoke(track, mediaVolume)
+            ?: (track.setStereoVolume(mediaVolume, mediaVolume) == AudioTrack.SUCCESS) }.getOrDefault(false)
         if (applied) entry.appliedVolume = mediaVolume
     }
 
@@ -227,6 +234,9 @@ class AndroidMediaSink(
     private val mtkDecoderTuningEnabled: Boolean = false,
     /** Opt-in (#946): navigation prompts request duckable focus while the iPhone ducks audio. Needs [audioFocusEnabled]. */
     navigationPromptAudioFocus: Boolean = false,
+    /** AION app-local call/nav/media arbitration; native volume groups still require vehicle validation. */
+    private val vehicleAudioPriorityEnabled: Boolean = false,
+    private val onVehicleAudioUsageChanged: (AndroidMediaSink, Int?) -> Unit = { _, _ -> },
 ) : MediaSink {
     // Each downlink publishes its own reference; a mic must match that stream and sample rate.
     private val callEchoReferences = ConcurrentHashMap<AudioStreamId, EchoReference>()
@@ -235,26 +245,72 @@ class AndroidMediaSink(
     private val audioManager = appContext?.getSystemService(AudioManager::class.java)
     private val audioFocusCoordinator = AudioFocusCoordinator(
         appContext,
-        audioFocusEnabled,
+        audioFocusEnabled || vehicleAudioPriorityEnabled,
         audioFocusAutoYield,
         onAudioDiagnostic,
+        setTrackVolume = if (vehicleAudioPriorityEnabled) { track, gain ->
+            audioRenderers.values.firstOrNull { it.ownsTrack(track) }?.updateFocusGain(gain) ?: false
+        } else null,
+        externalFocusOnly = vehicleAudioPriorityEnabled,
     )
+
+    private val priorityHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val vehiclePriority: VehicleAudioPriority<AudioRenderer>? = if (vehicleAudioPriorityEnabled) {
+        VehicleAudioPriority(
+            schedule = { delay, task ->
+                val runnable = Runnable { task() }
+                priorityHandler.postDelayed(runnable, delay)
+                val cancel: () -> Unit = { priorityHandler.removeCallbacks(runnable) }
+                cancel
+            },
+            apply = { renderer, state -> renderer.setVehiclePriorityState(state) },
+            pendingNavigationMillis = { it.pendingNavigationMillis() },
+            report = onAudioDiagnostic,
+            onChannelChanged = { channel ->
+                val usage = when (channel) {
+                    AudioChannel.PHONE -> AudioAttributes.USAGE_VOICE_COMMUNICATION
+                    AudioChannel.NAVIGATION -> AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
+                    AudioChannel.ASSISTANT -> AudioAttributes.USAGE_ASSISTANT
+                    AudioChannel.MEDIA -> AudioAttributes.USAGE_MEDIA
+                    null -> null
+                }
+                vehicleAudioUsage = usage
+                onVehicleAudioUsageChanged(this, usage)
+            },
+        )
+    } else null
 
     private val navigationPromptFocus = NavigationPromptFocus(
         appContext,
-        promptFocusEnabled = navigationPromptAudioFocus,
+        promptFocusEnabled = navigationPromptAudioFocus && !vehicleAudioPriorityEnabled,
         audioFocusEnabled = audioFocusEnabled,
         attributes = { navigationRouteAttributes(navigationChannel) },
         report = onAudioDiagnostic,
     )
 
+    override fun requestNavigationRedundancy(): Boolean = vehicleAudioPriorityEnabled
+
     override fun onAudioDuck(ducked: Boolean) {
+        vehiclePriority?.onNavigationDuck(ducked)
         if (ducked) navigationPromptFocus.onDuck() else navigationPromptFocus.onUnduck()
     }
+
+    override fun onPhoneCallFrame(frame: com.shilapi.xcertplay.iap2.wire.Iap2Frame) {
+        vehiclePriority?.onCallFrame(frame)
+    }
+
+    @Volatile private var vehicleAudioUsage: Int? = null
+    fun currentVehicleAudioUsage(): Int? = vehicleAudioUsage
+    fun canResumeVehicleMusic(): Boolean = vehiclePriority?.voiceBusy() == false
 
     /** The media-key session may own Android's current focus request for this same sink. */
     fun onMediaAudioFocusChanged(change: Int) {
         audioFocusCoordinator.onExternalFocusChange(change)
+    }
+
+    /** Relative music level during navigation only; call interruption keeps higher priority. */
+    fun setNavigationMusicPercent(percent: Int) {
+        vehiclePriority?.setNavigationMusicPercent(percent)
     }
 
     private val screenStateLock = Any()
@@ -277,6 +333,7 @@ class AndroidMediaSink(
     internal var detachGraceNanos = 500_000_000L
     private val mediaAudioTypes = mutableSetOf<AudioStreamId>()
     private val audioRenderers = ConcurrentHashMap<AudioStreamId, AudioRenderer>()
+    private var audioClosed = false // guarded by this
     @Volatile private var navigationAttenuationDb = NavigationAudioGain.clamp(navigationAttenuationDb)
 
     /** Apply a saved Audio setting to existing navigation tracks without reconnecting CarPlay. */
@@ -536,17 +593,17 @@ class AndroidMediaSink(
     }
 
     override fun onAudioStarted(id: AudioStreamId, format: AudioFormat, firstSample: Int) {
-        audioRenderer(id, format).start()
+        audioRenderer(id, format)?.start() ?: return
         if (format.audioType == "media") updateMediaAudio(id, true)
     }
 
     override fun onAudioRtp(id: AudioStreamId, format: AudioFormat, rtp: ByteArray, sample: Int) {
-        audioRenderer(id, format).submit(rtp, sample)
+        audioRenderer(id, format)?.submit(rtp, sample)
     }
 
     override fun onAudioStopped(id: AudioStreamId) {
         synchronized(this) {
-            audioRenderers.remove(id)?.close()
+            audioRenderers.remove(id)?.let { vehiclePriority?.remove(it); it.close() }
             callEchoReferences.remove(id)
         }
         updateMediaAudio(id, false)
@@ -571,7 +628,7 @@ class AndroidMediaSink(
                 MicrophoneUplink(config, onAudioDiagnostic,
                     speakerphoneCall = speakerphoneCall,
                     echoReference = if (config.audioType == TELEPHONY_AUDIO_TYPE) callEchoReferences[id] else null,
-                    audioManager = audioManager)
+                    audioManager = audioManager, adaptCaptureChannels = vehicleAudioPriorityEnabled)
             }
             if (!uplink.start()) {
                 microphoneUplinks.remove(id, uplink)
@@ -661,6 +718,11 @@ class AndroidMediaSink(
     }
 
     fun close() {
+        val closingAudio = synchronized(this) {
+            audioClosed = true
+            audioRenderers.values.toList().also { audioRenderers.clear() }
+        }
+        vehiclePriority?.close()
         AmbientMusicController.closeSink(ambientSinkToken)
         synchronized(videoOwnershipLock) {
             videoClosed = true
@@ -682,8 +744,7 @@ class AndroidMediaSink(
         // Audio workers close asynchronously; none may reacquire focus after their sink closes.
         audioFocusCoordinator.close()
         navigationPromptFocus.close()
-        audioRenderers.values.forEach(AudioRenderer::close)
-        audioRenderers.clear()
+        closingAudio.forEach(AudioRenderer::close)
         callEchoReferences.clear()
         val hadMedia = synchronized(mediaAudioTypes) { mediaAudioTypes.isNotEmpty().also { mediaAudioTypes.clear() } }
         if (hadMedia) onMediaAudioChanged(false)
@@ -728,10 +789,11 @@ class AndroidMediaSink(
     ).also { if (startImmediately) it.start() }
 
     @Synchronized
-    private fun audioRenderer(id: AudioStreamId, format: AudioFormat): AudioRenderer {
+    private fun audioRenderer(id: AudioStreamId, format: AudioFormat): AudioRenderer? {
+        if (audioClosed) return null
         val existing = audioRenderers[id]
         if (existing?.format == format) return existing
-        existing?.close()
+        existing?.let { vehiclePriority?.remove(it); it.close() }
         // A replacement owns a fresh ring: the old worker can still finish a blocking write.
         // The car's phone audio state cancels the echo itself; a second canceller would work against it.
         val echoReference = if (callEchoCancellation && format.audioType == TELEPHONY_AUDIO_TYPE && format.sampleRate > 0 &&
@@ -762,6 +824,10 @@ class AndroidMediaSink(
             it.setNavigationAttenuationDb(navigationAttenuationDb)
             if (format.audioType == TELEPHONY_AUDIO_TYPE) it.onRoutedToEarpiece = { moveCallToLoudspeaker(id) }
             audioRenderers[id] = it
+            if (vehicleAudioPriorityEnabled) {
+                it.enableVehiclePriority()
+                vehiclePriority?.register(it, it.priorityChannel)
+            }
             // Cover a Settings change made while this renderer was being prepared.
             it.setNavigationAttenuationDb(navigationAttenuationDb)
         }
@@ -1806,7 +1872,20 @@ private class AudioRenderer(
     @Volatile private var running = true
     @Volatile private var started = false
     private var codec: MediaCodec? = null
-    private var track: AudioTrack? = null
+    @Volatile private var track: AudioTrack? = null
+    @Volatile private var vehiclePriorityEnabled = false
+    // Published by the decoder worker. Never read the native track on the focus thread.
+    @Volatile private var navigationEndMs: Long? = null
+
+    fun pendingNavigationMillis(): Long =
+        navigationEndMs?.let { (it - System.nanoTime() / 1_000_000L).coerceAtLeast(0L) } ?: 0L
+    @Volatile private var callPauseRequested = false
+    private val gainLock = Any()
+    private var focusGain = 1f
+    private var vehicleGain = 1f
+    private var appliedVehicleGain: Float? = null
+    private var workerPausedForCall = false
+    private var resumeAfterCall = false
     @Volatile private var navigationAttenuationDb = 0
     private var appliedNavigationAttenuationDb: Int? = null
     private var pcm = ByteArray(64 * 1024)
@@ -1821,6 +1900,12 @@ private class AudioRenderer(
     private var inputQueued = 0
     private var inputDropped = 0
     private var shortOpusPackets = 0
+    private var acceptedShortOpusPackets = 0
+    private var rejectedShortOpusPackets = 0
+    private val shortOpusLengths = IntArray(4)
+    private val shortOpusValidator by lazy {
+        runCatching { OpusShortPacketValidator(format.sampleRate, pcmChannels) }.getOrNull()
+    }
     private var decoderUnavailablePackets = 0
     private var outputBuffers = 0
     private var firstPcmLogged = false
@@ -1864,13 +1949,91 @@ private class AudioRenderer(
     private var decoderOutputReports = 0
     private val thread = Thread(::run, "carplay-audio").apply { isDaemon = true }
 
+    val priorityChannel: AudioChannel get() = if (format.audioType == "telephony") AudioChannel.PHONE
+        else mappedSelection().channel
+
+    private var aionOpus: AionOpusPlayback? = null
+    private val aionVoice: Boolean get() = vehiclePriorityEnabled &&
+        (priorityChannel == AudioChannel.PHONE || priorityChannel == AudioChannel.NAVIGATION)
+
+    fun enableVehiclePriority() {
+        check(!started)
+        vehiclePriorityEnabled = true
+        if (aionVoice && format.codec == AudioCodecKind.OPUS) {
+            aionOpus = AionOpusPlayback(format.sampleRate, pcmChannels, format.rtpClockRate,
+                navigation = priorityChannel == AudioChannel.NAVIGATION)
+            packetOrder = AudioPacketReorder { packet ->
+                ((packet.rtp[2].toInt() and 0xff) shl 8) or (packet.rtp[3].toInt() and 0xff)
+            }
+        }
+    }
+
+    fun ownsTrack(candidate: AudioTrack): Boolean = track === candidate
+
+    fun updateFocusGain(gain: Float): Boolean = synchronized(gainLock) {
+        focusGain = gain
+        applyVehicleGainLocked()
+    }
+
+    fun setVehiclePriorityState(state: VehicleAudioPriority.State) = synchronized(gainLock) {
+        callPauseRequested = state.pausedForCall
+        vehicleGain = state.gain
+        applyVehicleGainLocked()
+    }
+
+    private fun applyVehicleGain(): Boolean = synchronized(gainLock) { applyVehicleGainLocked() }
+
+    private fun applyVehicleGainLocked(): Boolean {
+        if (!vehiclePriorityEnabled) return false
+        val current = track ?: return true
+        val gain = VehicleAudioPriority.combinedGain(focusGain, vehicleGain)
+        if (appliedVehicleGain == gain) return true
+        val applied = runCatching { current.setStereoVolume(gain, gain) == AudioTrack.SUCCESS }.getOrDefault(false)
+        if (applied) appliedVehicleGain = gain
+        report("Audio: AION relative volume audioType=${format.audioType} gain=$gain applied=$applied")
+        return applied
+    }
+
+    /** Only the decoder worker pauses, flushes or resumes the native track. */
+    private fun syncCallPause(): Boolean {
+        if (!vehiclePriorityEnabled) return false
+        val requested = callPauseRequested
+        if (requested == workerPausedForCall) return requested
+        val current = track ?: return requested
+        queue.clear()
+        packetOrder?.discardPending()
+        codec?.flush()
+        aionOpus?.reset()
+        if (requested) {
+            resumeAfterCall = playbackStarted && current.playState == AudioTrack.PLAYSTATE_PLAYING
+            if (current.playState == AudioTrack.PLAYSTATE_PLAYING) current.pause()
+            if (priorityChannel == AudioChannel.NAVIGATION) {
+                navigationEndMs = null
+                // Guidance that was buffered before the call may be minutes out of date.
+                current.flush()
+                bufferProgress.resetAfterFlush()
+                playbackStarted = false
+                prebufferBytes = 0
+                fadeApplied = false
+            }
+        } else {
+            clockTrim?.measureAgain()
+            if (resumeAfterCall && playbackStarted && running && !callPauseRequested) current.play()
+            resumeAfterCall = false
+        }
+        workerPausedForCall = requested
+        report("Audio: AION call pause audioType=${format.audioType} paused=$requested")
+        return requested
+    }
+
     fun start() {
-        if (started) return
+        if (started || !running) return
         started = true
         thread.start()
     }
 
     fun submit(rtp: ByteArray, sample: Int) {
+        if (callPauseRequested) return // Intentional suppression is not a transport underrun.
         val now = System.nanoTime()
         if (started) {
             packetsReceived.incrementAndGet()
@@ -1923,13 +2086,19 @@ private class AudioRenderer(
                 "mediaClockTrim=$mediaClockTrimEnabled") }
             when (format.codec) {
                 AudioCodecKind.AAC_LC -> configureCodec(MediaFormat.MIMETYPE_AUDIO_AAC)
-                AudioCodecKind.OPUS -> configureCodec(MediaFormat.MIMETYPE_AUDIO_OPUS)
+                AudioCodecKind.OPUS -> if (aionOpus == null) configureCodec(MediaFormat.MIMETYPE_AUDIO_OPUS)
+                    else report("Audio: AION Opus decoder=concentus lossRecovery=true rate=${format.sampleRate} channels=$pcmChannels")
                 AudioCodecKind.LPCM -> Unit
             }
             createTrack()
             diagnosticStage = "focus"
             requestAudioFocus()
             while (running) {
+                if (syncCallPause()) {
+                    queue.poll(AUDIO_POLL_MILLIS, TimeUnit.MILLISECONDS)
+                    logStatsIfDue()
+                    continue
+                }
                 // Report Settings changes from this worker, never from the UI thread, also between prompts.
                 applyNavigationAttenuation()
                 diagnosticStage = "packet"
@@ -1938,7 +2107,9 @@ private class AudioRenderer(
                 if (order == null) packet?.let(::handle)
                 else {
                     val now = System.nanoTime()
+                    val previousResets = order.resets
                     val ready = if (packet != null) order.offer(packet, now) else order.drain(now)
+                    if (order.resets != previousResets) aionOpus?.reset()
                     ready.forEach(::handle)
                 }
                 // Output becomes ready asynchronously, including after the last packet of a burst.
@@ -2030,7 +2201,9 @@ private class AudioRenderer(
         actualLegacyStreamType = streamOverride.takeIf { it != 0 }
         var attributes = audioAttributesFor(selection, streamOverride)
         trackAttributes = attributes
-        val plan = MediaAudioBuffer.plan(selection.channel == AudioChannel.MEDIA,
+        val plan = if (aionVoice) {
+            AionCallAudioBuffer.plan(format.sampleRate, pcmChannels, minBuffer)
+        } else MediaAudioBuffer.plan(selection.channel == AudioChannel.MEDIA,
             format.sampleRate, format.channels, minBuffer, mediaBufferMillis)
         bytesPerSecond = format.sampleRate * frameBytes
         val built: AudioTrack
@@ -2071,6 +2244,12 @@ private class AudioRenderer(
             )
         }
         track = built
+        applyVehicleGain()
+        if (vehiclePriorityEnabled && priorityChannel == AudioChannel.PHONE) {
+            val message = "Audio: AION call attenuation=${AION_CALL_ATTENUATION_DB}dB method=pcm"
+            Log.i(TAG, message)
+            report(message)
+        }
         if (mappedChannel == AudioChannel.PHONE) {
             val listener = AudioRouting.OnRoutingChangedListener { routing -> checkCallRoute(routing.routedDevice) }
             if (runCatching { built.addOnRoutingChangedListener(listener, Handler(Looper.getMainLooper())) }.isSuccess) {
@@ -2298,16 +2477,29 @@ private class AudioRenderer(
             }
             AudioCodecKind.OPUS -> {
                 val accessUnit = rtp.copyOfRange(12, rtp.size)
+                aionOpus?.let { decoder ->
+                    inputQueued++
+                    val sequence = ((rtp[2].toInt() and 0xff) shl 8) or (rtp[3].toInt() and 0xff)
+                    decoder.decode(accessUnit, sequence, packet.sample) { decoded ->
+                        outputBuffers++
+                        writePcm(decoded)
+                    }
+                    return
+                }
                 if (accessUnit.size < MIN_OPUS_PACKET_BYTES) {
                     shortOpusPackets++
+                    shortOpusLengths[accessUnit.size]++
+                    val accepted = vehiclePriorityEnabled && priorityChannel == AudioChannel.PHONE &&
+                        shortOpusValidator?.accepts(accessUnit) == true
+                    if (accepted) acceptedShortOpusPackets++ else rejectedShortOpusPackets++
                     if (!firstOpusShortPacketLogged) {
                         firstOpusShortPacketLogged = true
                         Log.i(
                             TAG,
-                            "audio Opus skipping short packet bytes=${accessUnit.size}",
+                            "audio Opus short packet bytes=${accessUnit.size} validated=$accepted",
                         )
                     }
-                    return
+                    if (!accepted) return
                 }
                 feedCodec(accessUnit, timestampUs)
             }
@@ -2432,6 +2624,10 @@ private class AudioRenderer(
             )
         }
         voiceFilter?.process(data, offset, length)
+        if (vehiclePriorityEnabled && priorityChannel == AudioChannel.PHONE) {
+            // This firmware's call amplifier clips at full CarPlay PCM level. Keep native volume ownership.
+            NavigationAudioGain.scalePcm16(data, offset, length, AION_CALL_ATTENUATION_DB)
+        }
         applyNavigationAttenuation()
         attenuateNavigation(data, offset, length)
         if (!fadeApplied) {
@@ -2439,7 +2635,7 @@ private class AudioRenderer(
             fadeApplied = true
         }
         var written = 0
-        while (written < length && running) {
+        while (written < length && running && !callPauseRequested) {
             val writeLength = if (playbackStarted) {
                 length - written
             } else {
@@ -2492,6 +2688,7 @@ private class AudioRenderer(
     }
 
     private fun startPlayback(track: AudioTrack) {
+        if (callPauseRequested) return
         diagnosticStage = "track-play"
         underrunsAtPlaybackStart = track.underrunCount
         headAtPlaybackStart = track.playbackHeadPosition
@@ -2513,6 +2710,9 @@ private class AudioRenderer(
         runCatching {
             val pendingFrames = bufferProgress.queuedBytes(track.playbackHeadPosition) / frameBytes
             val bufferedMillis = (pendingFrames * 1000L + format.sampleRate - 1L) / format.sampleRate
+            if (vehiclePriorityEnabled && !priorityVoice) {
+                navigationEndMs = System.nanoTime() / 1_000_000L + bufferedMillis
+            }
             NavigationPlayback.played(navigationPlaybackToken, actualLegacyStreamType, bufferedMillis, priorityVoice)
         }
     }
@@ -2564,12 +2764,15 @@ private class AudioRenderer(
     }
 
     private fun maintainPlaybackBuffer() {
+        if (callPauseRequested) return
         val track = track ?: return
-        if (bufferProgress.shouldRebuffer(mappedChannel == AudioChannel.MEDIA, playbackStarted,
+        val bufferedAudio = mappedChannel == AudioChannel.MEDIA || aionVoice
+        if (bufferProgress.shouldRebuffer(bufferedAudio, playbackStarted,
                 track.underrunCount > underrunsAtPlaybackStart, queue.isEmpty(), track.playbackHeadPosition,
                 startThresholdBytes / 2L)) {
             // The hardware buffer has starved below the recovery floor. Pause without flushing
-            // or discarding PCM, then use the configured start threshold again when music resumes.
+            // or discarding PCM, then restore its start threshold. AION voice streams need the same
+            // recovery: leaving the track running empty never rebuilds its jitter reserve.
             track.pause()
             playbackStarted = false
             // Pausing retains queued PCM. Count it toward the restart threshold so a
@@ -2619,7 +2822,7 @@ private class AudioRenderer(
             "trackBufferFrames=${currentTrack?.bufferSizeInFrames ?: -1} " +
             "rx=${packetsReceived.getAndSet(0)} " +
             "dropped=${packetsDropped.getAndSet(0)} underruns=+${underruns - statsLastUnderruns} queue=${queue.size} " +
-            "playing=$playbackStarted maxGapMs=${maxArrivalGapMs.getAndSet(0)} " +
+            "playing=$playbackStarted callPaused=$workerPausedForCall maxGapMs=${maxArrivalGapMs.getAndSet(0)} " +
             "sinceRxMs=${if (lastRx == 0L) -1 else (now - lastRx) / 1_000_000L} maxWriteMs=$maxWriteMs " +
             "writtenFrames=$writtenFramesThisWindow totalWrittenFrames=$totalWrittenFrames " +
             "playbackHeadFrames=${playbackHeadFrames ?: -1} playbackAdvanceFrames=${playbackAdvanceFrames ?: -1} " +
@@ -2630,15 +2833,27 @@ private class AudioRenderer(
             "playbackRate=${clockTrim?.rate ?: -1} ended=$force"
         Log.i(STATS_TAG, line)
         report(line)
+        aionOpus?.let {
+            val recovery = "Audio: AION Opus recovery audioType=${format.audioType} " +
+                "decoded=${it.decodedPackets} concealedFrames=${it.concealedFrames} " +
+                "gapEvents=${it.gapEvents} longestGapFrames=${it.longestGapFrames} smoothedEdges=${it.smoothedEdges} " +
+                "rejected=${it.rejectedPackets} late=${it.latePackets} resets=${it.resets}"
+            Log.i(STATS_TAG, recovery)
+            report(recovery)
+        }
         packetOrder?.let { order ->
-            report("Audio: packet order audioType=${format.audioType} pending=${order.size} " +
-                "heldTotal=${order.reordered} lateDroppedTotal=${order.lateDropped} missingTotal=${order.missing} resets=${order.resets}")
+            val packetStats = "Audio: packet order audioType=${format.audioType} pending=${order.size} " +
+                "heldTotal=${order.reordered} lateDroppedTotal=${order.lateDropped} missingTotal=${order.missing} resets=${order.resets}"
+            if (aionOpus != null) Log.i(STATS_TAG, packetStats)
+            report(packetStats)
         }
         if (format.codec != AudioCodecKind.LPCM) {
             // Keep this separate: the exported diagnostic recorder caps each line at 700 characters.
             val decoderLine = "Audio: decoder stats audioType=${format.audioType} codec=${format.codec} " +
                 "inputQueuedTotal=$inputQueued inputDroppedTotal=$inputDropped " +
-                "shortOpusPacketsTotal=$shortOpusPackets decoderUnavailablePacketsTotal=$decoderUnavailablePackets " +
+                "shortOpusPacketsTotal=$shortOpusPackets shortAcceptedTotal=$acceptedShortOpusPackets " +
+                "shortRejectedTotal=$rejectedShortOpusPackets shortLengths=${shortOpusLengths.joinToString(",")} " +
+                "decoderUnavailablePacketsTotal=$decoderUnavailablePackets " +
                 "outputBuffersTotal=$outputBuffers ended=$force"
             Log.i(STATS_TAG, decoderLine)
             runCatching { report(decoderLine) }
@@ -2726,6 +2941,7 @@ private class AudioRenderer(
         const val TAG = "xcertplay-usb"
         const val AAC_OBJECT_TYPE_LC = 2
         const val MIN_OPUS_PACKET_BYTES = 4
+        const val AION_CALL_ATTENUATION_DB = -14
         const val OPUS_CODEC_DELAY_NANOS = 6_500_000L
         const val OPUS_SEEK_PRE_ROLL_NANOS = 80_000_000L
         const val INPUT_TIMEOUT_US = 10_000L

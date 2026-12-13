@@ -54,9 +54,9 @@ public final class BluetoothMediaActivity extends AionPanelActivity {
         live=label("正在读取电话与媒体接口…",23);ProjectionUi.add(root,live);
         history=label("",19);ProjectionUi.add(root,history);
         root=ProjectionUi.card(page,"随车启动");
-        autoDiPlay=ProjectionUi.toggle(root,"蓝牙连接后启动 CarPlay");
+        autoDiPlay=ProjectionUi.toggle(root,"蓝牙就绪后启动 CarPlay");
         launchStatus=label("",18);ProjectionUi.add(root,launchStatus);
-        ProjectionUi.add(root,label("开启后，收到所选手机的蓝牙连接广播即直接启动 CarPlay 连接界面，并沿用已保存的热点设置。与自动关闭媒体相互独立。",18));
+        ProjectionUi.add(root,label("车机蓝牙就绪后主动连接所选 iPhone，手机不在车内时也可能显示连接页。保留蓝牙连接触发和已保存的热点设置。",18));
         autoDiPlay.setOnCheckedChangeListener((view,checked)->{
             if(rendering)return;
             if(!checked){prefs.edit().putBoolean(BluetoothPolicyService.AUTO_DIPLAY,false).putString(BluetoothPolicyService.LAUNCH_STATUS,"已停用自动打开 DiPlay").commit();render();return;}
@@ -64,7 +64,7 @@ public final class BluetoothMediaActivity extends AionPanelActivity {
             if(device==null){render();return;}
             com.shilapi.xcertplay.AionIntegration.savePhone(this,device.getAddress(),device.getName()==null?"iPhone":device.getName());
             prefs.edit().putString(BluetoothPolicyService.ADDRESS,device.getAddress()).putString(BluetoothPolicyService.NAME,device.getName()).apply();
-            prefs.edit().putBoolean(BluetoothPolicyService.AUTO_DIPLAY,true).putString(BluetoothPolicyService.LAUNCH_STATUS,"已开启，等待所选手机的蓝牙连接广播").commit();
+            prefs.edit().putBoolean(BluetoothPolicyService.AUTO_DIPLAY,true).putString(BluetoothPolicyService.LAUNCH_STATUS,"已开启，等待车机蓝牙就绪或手机连接").commit();
             BluetoothPolicyService.startIfEnabled(this);render();
         });
         root=ProjectionUi.card(page,"自动管理媒体连接");
@@ -72,7 +72,7 @@ public final class BluetoothMediaActivity extends AionPanelActivity {
         ProjectionUi.add(root,label("启用后会有后台常驻通知，并保存你选择的手机。原车蓝牙电话连接后自动关闭媒体连接；原车蓝牙音乐将无法通过这部手机播放，DiPlay 可继续走车机热点。停用后不会擅自重新连接媒体。原车若限制开机自启动，需要在下次启动后确认此页状态。",18));
         autoMedia.setOnCheckedChangeListener((view,checked)->{
             if(rendering)return;
-            if(!checked){prefs.edit().putBoolean(BluetoothPolicyService.ENABLED,false).putString(BluetoothPolicyService.STATUS,"已停用；需要媒体时可在原车设置重新勾选").commit();stopService(new Intent(this,BluetoothPolicyService.class));render();return;}
+            if(!checked){prefs.edit().putBoolean(BluetoothPolicyService.ENABLED,false).putString(BluetoothPolicyService.STATUS,"已停用媒体策略；需要媒体时可在原车设置重新勾选").commit();if(!BluetoothPolicyService.autoPhoneEnabled(this))stopService(new Intent(this,BluetoothPolicyService.class));render();return;}
             BluetoothDevice d=selected();
             if(d==null){render();return;}
             if(profiles.state(true,d)<0 || profiles.state(false,d)<0){prefs.edit().putString(BluetoothPolicyService.STATUS,"接口尚未就绪，等电话和媒体状态均能读取后再启用，不会猜测操作。").apply();render();return;}
@@ -91,10 +91,11 @@ public final class BluetoothMediaActivity extends AionPanelActivity {
         if(live==null || prefs==null || isDestroyed())return;
         boolean active=prefs.getBoolean(BluetoothPolicyService.ENABLED,false);
         boolean phoneAuto=prefs.getBoolean(BluetoothPolicyService.AUTO_DIPLAY,false);
+        boolean phonePolicy=BluetoothPolicyService.autoPhoneEnabled(this);
         BluetoothDevice d=selected();
         String status=profiles.adapter==null?"车机没有蓝牙适配器":!profiles.adapter.isEnabled()?"车机蓝牙未开启":d==null?"尚未选择配对手机":"电话："+BluetoothProfiles.label(profiles.state(true,d))+"；媒体："+BluetoothProfiles.label(profiles.state(false,d));
         if(!profiles.error.isEmpty())status+="\n接口检查："+profiles.error;
-        live.setText((active?"自动处理已启用\n":"自动处理未启用\n")+status);
+        live.setText((active || phonePolicy?"自动处理已启用\n":"自动处理未启用\n")+status);
         history.setText("最近状态："+prefs.getString(BluetoothPolicyService.STATUS,"尚未执行自动处理"));
         rendering=true;
         try{
@@ -105,7 +106,7 @@ public final class BluetoothMediaActivity extends AionPanelActivity {
         for(int n=0;n<deviceRows.size();n++){
             Button row=deviceRows.get(n);
             row.setText((!devices.isEmpty() && n==selectedIndex?"✓ ":"")+deviceNames.get(n));
-            row.setEnabled(!active && !phoneAuto && !devices.isEmpty());
+            row.setEnabled(!active && !phoneAuto && !BluetoothPolicyService.autoPhoneEnabled(this) && !devices.isEmpty());
         }
     }
 }

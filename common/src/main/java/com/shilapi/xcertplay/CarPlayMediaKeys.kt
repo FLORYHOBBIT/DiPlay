@@ -23,6 +23,7 @@ import com.shilapi.xcertplay.compat.AudioFocusRequestCompat
 import com.shilapi.xcertplay.host.R
 import com.shilapi.xcertplay.hud.BydOutputSettings
 import com.shilapi.xcertplay.media.CarPlayNowPlaying
+import com.shilapi.xcertplay.media.AndroidMediaSink
 import com.shilapi.xcertplay.orchestration.CarPlayController
 import java.util.concurrent.Executors
 import java.util.concurrent.Executor
@@ -62,6 +63,14 @@ internal object CarPlayMediaKeys {
     private var focusOwner: Any? = null
     private var focusEventRevision = 0L
     private var focusHeld = false
+    private var vehicleAudioOwner: AndroidMediaSink? = null
+    private var vehicleAudioUsage: Int? = null
+    private var vehicleRequestedUsage: Int? = null
+    private var vehicleUsageRevision = 0L
+    private var navigationVolumeProvider: AionNavigationVolumeProvider? = null
+    private var navigationVolumeGeneration = 0L
+    private var nativeVolumeControl: AionNativeVolumeControl? = null
+    private var vehicleVolumeSuspended = true
     /** Some car firmware never sends a gain callback after the phone call ends. */
     private var transientFocusInterrupted = false
     private var appContext: Context? = null
@@ -72,25 +81,66 @@ internal object CarPlayMediaKeys {
     private val artworkCache = LinkedHashMap<Int, Bitmap?>()
     private var placeholder: Bitmap? = null
 
-    @Synchronized
-    fun attach(context: Context, next: CarPlayController) {
-        if (controller !== next) {
-            releaseLocked()
-            artworkOwner = artworkQueue.newSession()
+    fun attach(context: Context, next: CarPlayController, audioOwner: AndroidMediaSink? = null) {
+        val vehicleOwner = audioOwner?.takeIf { AionIntegration.enabled(context) && AionIntegration.supported() }
+        val revision = synchronized(this) {
+            if (controller !== next || vehicleAudioOwner !== vehicleOwner) {
+                releaseLocked()
+                artworkOwner = artworkQueue.newSession()
+            }
+            appContext = context.applicationContext
+            controller = next
+            vehicleAudioOwner = vehicleOwner
+            vehicleUsageRevision++
+            if (!AionIntegration.enabled(context)) GeelyWheelKeys.start(context)
+            com.shilapi.xcertplay.media.AmbientMusicController.claimPlaybackOwner(next)
+            next.playbackListener = { playing ->
+                com.shilapi.xcertplay.media.AmbientMusicController.phonePlaybackChanged(next, playing)
+                onIphonePlaying(next, playing)
+            }
+            next.nowPlayingListener = { _ -> onNowPlayingChanged(next) }
+            next.artworkListener = { id, bytes -> onArtworkChanged(next, id, bytes) }
+            val retained = next.nowPlayingSnapshot()
+            onNowPlayingChanged(next)
+            next.matchingArtworkSnapshot(retained.artworkTransferId)?.let { onArtworkChanged(next, it.id, it.bytes) }
+            vehicleUsageRevision
         }
-        appContext = context.applicationContext
-        controller = next
-        if (!AionIntegration.enabled(context)) GeelyWheelKeys.start(context)
-        com.shilapi.xcertplay.media.AmbientMusicController.claimPlaybackOwner(next)
-        next.playbackListener = { playing ->
-            com.shilapi.xcertplay.media.AmbientMusicController.phonePlaybackChanged(next, playing)
-            onIphonePlaying(next, playing)
+        // The policy invokes us while holding its own monitor. Never query it under the keys monitor.
+        if (vehicleOwner != null) {
+            val usage = vehicleOwner.currentVehicleAudioUsage()
+            synchronized(this) {
+                if (vehicleAudioOwner === vehicleOwner && vehicleUsageRevision == revision) {
+                    postVehicleUsageLocked(vehicleOwner, usage, revision)
+                }
+            }
         }
-        next.nowPlayingListener = { _ -> onNowPlayingChanged(next) }
-        next.artworkListener = { id, bytes -> onArtworkChanged(next, id, bytes) }
-        val retained = next.nowPlayingSnapshot()
-        onNowPlayingChanged(next)
-        next.matchingArtworkSnapshot(retained.artworkTransferId)?.let { onArtworkChanged(next, it.id, it.bytes) }
+    }
+
+    /** One AION owner supplies both focus and the media session's local volume purpose. */
+    fun onVehicleAudioUsageChanged(expected: AndroidMediaSink, usage: Int?) {
+        synchronized(this) {
+            if (vehicleAudioOwner !== expected) return
+            val revision = ++vehicleUsageRevision
+            postVehicleUsageLocked(expected, usage, revision)
+        }
+    }
+
+    private fun postVehicleUsageLocked(expected: AndroidMediaSink, usage: Int?, revision: Long) {
+        // Publish before queuing platform work: a call invalidates queued navigation key events immediately.
+        if (vehicleAudioUsage != usage) {
+            vehicleVolumeSuspended = true
+            nativeVolumeControl?.release()
+        }
+        if (usage == AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE) nativeVolumeControl?.navigationHeartbeat()
+        vehicleAudioUsage = usage
+        if (usage != AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE) clearNavigationVolumeLocked()
+        mainHandler.post {
+            synchronized(this) {
+                if (vehicleAudioOwner !== expected || vehicleUsageRevision != revision) return@synchronized
+                applyVehicleUsageLocked()
+                publishPlaybackStateLocked()
+            }
+        }
     }
 
     /** Ends key handling for [expected]; a newer controller's state is left alone. */
@@ -276,6 +326,10 @@ internal object CarPlayMediaKeys {
     private fun regainFocusLocked() = regainFocusLocked(onIphonePlaybackResume = false)
 
     private fun regainFocusLocked(onIphonePlaybackResume: Boolean) {
+        if (vehicleAudioOwner != null && vehicleRequestedUsage != vehicleAudioUsage) {
+            applyVehicleUsageLocked()
+            return
+        }
         val request = focusRequest ?: return
         // Do not compete with an ongoing call. Only a fresh iPhone play transition may
         // retry a transient loss for which the head unit never sent AUDIOFOCUS_GAIN.
@@ -294,8 +348,196 @@ internal object CarPlayMediaKeys {
         val context = appContext ?: return
         if (controller == null) return
         mediaAudioActive = active
-        if (active && session == null) start(context) else if (active) regainFocusLocked()
+        if (vehicleAudioOwner != null) applyVehicleUsageLocked()
+        else if (active && session == null) start(context) else if (active) regainFocusLocked()
         publishPlaybackStateLocked()
+    }
+
+    private fun vehicleAttributes(usage: Int) = AudioAttributes.Builder()
+        .setUsage(usage)
+        .setContentType(if (usage == AudioAttributes.USAGE_MEDIA) AudioAttributes.CONTENT_TYPE_MUSIC
+            else AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+
+    private fun applyVehicleUsageLocked() {
+        val context = appContext ?: return
+        val expectedController = controller ?: return
+        val usage = vehicleAudioUsage
+        if (usage == null) {
+            // No CarPlay voice renderer during a native HFP call: leave its focus owner alone.
+            nativeVolumeControl?.request(null)
+            clearNavigationVolumeLocked()
+            session?.setPlaybackToLocal(vehicleAttributes(AudioAttributes.USAGE_MEDIA))
+            abandonVehicleFocusLocked()
+            return
+        }
+        if (session == null) createSessionLocked(context)
+        val attributes = vehicleAttributes(usage)
+        // AION's amplifier also ducks stream 3 on a transient navigation request.
+        // While our music owns focus let VehicleAudioPriority be the only ducker.
+        // Keep native guidance attributes for volume keys and the actual voice track.
+        val heldUsage = focusRequest?.attributes?.usage
+        val guidance = AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
+        val media = AudioAttributes.USAGE_MEDIA
+        val sharing = heldUsage == media && vehicleRequestedUsage == guidance
+        if ((usage == guidance && vehicleRequestedUsage == media && heldUsage == media &&
+                mediaAudioActive && focusHeld && !transientFocusInterrupted) ||
+            (usage == media && sharing)) {
+            vehicleRequestedUsage = usage
+            vehicleVolumeSuspended = !focusHeld || transientFocusInterrupted
+            setVehicleSessionVolumeLocked(context, expectedController, usage, attributes)
+            Log.i(TAG, "AION retained music focus usage=$usage held=$focusHeld")
+            return
+        }
+        if (focusRequest != null && vehicleRequestedUsage == usage && !(sharing && !mediaAudioActive)) {
+            setVehicleSessionVolumeLocked(context, expectedController, usage, attributes)
+            return
+        }
+        // An empty focus stack wakes the factory default source. For music/guidance only,
+        // invalidate the old listener now, but retire its request after requesting the new one.
+        val handoff = focusHeld && (
+            (vehicleRequestedUsage == AudioAttributes.USAGE_MEDIA && usage == AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE) ||
+            (vehicleRequestedUsage == AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE && usage == AudioAttributes.USAGE_MEDIA)
+        )
+        val previous = if (handoff) focusRequest else null
+        if (previous == null) abandonVehicleFocusLocked()
+        else {
+            focusEventRevision++
+            transientFocusInterrupted = false
+            focusHeld = false
+        }
+        val owner = Any().also { focusOwner = it }
+        val gain = when (usage) {
+            AudioAttributes.USAGE_VOICE_COMMUNICATION -> AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+            AudioAttributes.USAGE_MEDIA -> AudioManager.AUDIOFOCUS_GAIN
+            else -> AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+        }
+        val request = AudioFocusRequestCompat(gain, attributes,
+            { change -> onFocusChanged(expectedController, owner, change) }, mainHandler)
+        vehicleRequestedUsage = usage
+        focusRequest = request
+        val audio = context.getSystemService(AudioManager::class.java)
+        focusHeld = try {
+            audio?.let(request::request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        } finally {
+            if (audio != null) previous?.abandon(audio)
+        }
+        vehicleVolumeSuspended = !focusHeld
+        setVehicleSessionVolumeLocked(context, expectedController, usage, attributes)
+        if (focusHeld) forwardGrantedFocusLocked()
+        Log.i(TAG, "AION audio purpose usage=$usage gain=$gain granted=$focusHeld")
+    }
+
+    private fun setVehicleSessionVolumeLocked(context: Context, expectedController: CarPlayController,
+        usage: Int, attributes: AudioAttributes) {
+        if (vehicleVolumeSuspended) {
+            nativeVolumeControl?.release()
+            clearNavigationVolumeLocked()
+            session?.setPlaybackToLocal(attributes)
+            return
+        }
+        val nativeStream = when (usage) {
+            AudioAttributes.USAGE_VOICE_COMMUNICATION -> AudioManager.STREAM_VOICE_CALL
+            AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE -> AionNavigationVolumeProvider.STREAM_NAVIGATION
+            else -> null
+        }
+        val native = nativeVolumeControl ?: createNativeVolumeControlLocked(context, expectedController)
+        if (native?.request(nativeStream) == true) {
+            // A remote provider makes SystemUI publish a second, media-labelled volume overlay.
+            clearNavigationVolumeLocked()
+            session?.setPlaybackToLocal(attributes)
+            return
+        }
+        if (usage != AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE) {
+            clearNavigationVolumeLocked()
+            session?.setPlaybackToLocal(attributes)
+            return
+        }
+        if (navigationVolumeProvider == null) {
+            val expectedSink = vehicleAudioOwner ?: return
+            val manager = context.getSystemService(AudioManager::class.java) ?: return
+            val generation = ++navigationVolumeGeneration
+            navigationVolumeProvider = AionNavigationVolumeProvider.create(NativeAionNavigationVolumeDriver(manager)) { action ->
+                mainHandler.post {
+                    synchronized(this) {
+                        if (controller === expectedController && vehicleAudioOwner === expectedSink &&
+                            navigationVolumeGeneration == generation &&
+                            vehicleAudioUsage == AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE) action()
+                    }
+                }
+            }
+        }
+        val provider = navigationVolumeProvider
+        if (provider != null) {
+            provider.refresh()
+            session?.setPlaybackToRemote(provider)
+        } else {
+            // A failed vendor query must not terminate CarPlay or guess a different stream.
+            session?.setPlaybackToLocal(attributes)
+        }
+    }
+
+    private fun createNativeVolumeControlLocked(context: Context,
+        expectedController: CarPlayController): AionNativeVolumeControl? {
+        // This hidden SDK 27 API is deliberately confined to the verified AION firmware.
+        if (android.os.Build.VERSION.SDK_INT != 27) return null
+        val expectedSink = vehicleAudioOwner ?: return null
+        val manager = context.getSystemService(AudioManager::class.java) ?: return null
+        val driver = NativeAionVolumeControlDriver(manager)
+        lateinit var control: AionNativeVolumeControl
+        control = AionNativeVolumeControl(
+            force = driver::force,
+            schedule = { delay, task ->
+                val runnable = Runnable {
+                    synchronized(this) {
+                        if (controller === expectedController && vehicleAudioOwner === expectedSink &&
+                            nativeVolumeControl === control) task()
+                    }
+                }
+                mainHandler.postDelayed(runnable, delay)
+                val cancel: () -> Unit = { mainHandler.removeCallbacks(runnable) }
+                cancel
+            },
+            unavailable = {
+                // Defer re-application until the failed lease has completed its cleanup.
+                mainHandler.post {
+                    synchronized(this) {
+                        if (controller === expectedController && vehicleAudioOwner === expectedSink &&
+                            nativeVolumeControl === control) applyVehicleUsageLocked()
+                    }
+                }
+            },
+        )
+        nativeVolumeControl = control
+        return control
+    }
+
+    private fun clearNavigationVolumeLocked() {
+        if (navigationVolumeProvider == null) return
+        navigationVolumeGeneration++
+        navigationVolumeProvider = null
+    }
+
+    private fun abandonVehicleFocusLocked() {
+        // Invalidate callbacks before abandon, which can itself synchronously deliver a callback.
+        focusOwner = null
+        vehicleVolumeSuspended = true
+        nativeVolumeControl?.release()
+        focusEventRevision++
+        val previous = focusRequest
+        focusRequest = null
+        focusHeld = false
+        transientFocusInterrupted = false
+        vehicleRequestedUsage = null
+        appContext?.getSystemService(AudioManager::class.java)?.let { previous?.abandon(it) }
+    }
+
+    private fun createSessionLocked(context: Context) {
+        session = MediaSession(context, "DiPlay CarPlay").apply {
+            setCallback(callback, mainHandler)
+            setMetadata(androidMetadata(nowPlaying, shownArtworkLocked()))
+            isActive = true
+        }
     }
 
     private fun start(context: Context) {
@@ -328,11 +570,7 @@ internal object CarPlayMediaKeys {
                 if (it) forwardGrantedFocusLocked()
             }
         }
-        session = MediaSession(context, "DiPlay CarPlay").apply {
-            setCallback(callback, mainHandler)
-            setMetadata(androidMetadata(nowPlaying, shownArtworkLocked()))
-            isActive = true
-        }
+        createSessionLocked(context)
         Log.i(TAG, "media keys active focusDisabled=$focusDisabled focusGranted=$granted")
         WheelKeyLog.note("media keys active focusDisabled=$focusDisabled focusGranted=$granted")
     }
@@ -351,6 +589,7 @@ internal object CarPlayMediaKeys {
         grantedRevision: Long? = null) {
         val current = synchronized(this) {
             if (controller !== expectedController || focusOwner !== owner ||
+                (vehicleAudioOwner != null && vehicleRequestedUsage != vehicleAudioUsage) ||
                 (grantedRevision != null && grantedRevision != focusEventRevision)) false
             else {
                 focusEventRevision += 1
@@ -361,9 +600,25 @@ internal object CarPlayMediaKeys {
                         transientFocusInterrupted = false
                     }
                     AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> transientFocusInterrupted = true
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                        if (vehicleAudioOwner != null) transientFocusInterrupted = true
+                    }
                     AudioManager.AUDIOFOCUS_GAIN -> {
                         focusHeld = true
                         transientFocusInterrupted = false
+                    }
+                }
+                if (vehicleAudioOwner != null) {
+                    if (change < 0) {
+                        vehicleVolumeSuspended = true
+                        nativeVolumeControl?.release()
+                        clearNavigationVolumeLocked()
+                        session?.setPlaybackToLocal(vehicleAttributes(vehicleAudioUsage ?: AudioAttributes.USAGE_MEDIA))
+                    } else if (change == AudioManager.AUDIOFOCUS_GAIN && vehicleVolumeSuspended) {
+                        vehicleVolumeSuspended = false
+                        val context = appContext
+                        val usage = vehicleAudioUsage
+                        if (context != null && usage != null) setVehicleSessionVolumeLocked(context, expectedController, usage, vehicleAttributes(usage))
                     }
                 }
                 true
@@ -379,6 +634,14 @@ internal object CarPlayMediaKeys {
     }
 
     private fun releaseLocked() {
+        vehicleVolumeSuspended = true
+        nativeVolumeControl?.close()
+        nativeVolumeControl = null
+        clearNavigationVolumeLocked()
+        vehicleAudioOwner = null
+        vehicleAudioUsage = null
+        vehicleRequestedUsage = null
+        vehicleUsageRevision++
         focusOwner = null
         controller?.let(com.shilapi.xcertplay.media.AmbientMusicController::releasePlaybackOwner)
         artworkOwner = null

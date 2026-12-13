@@ -12,6 +12,9 @@ internal class AudioPacketReorder<T>(private val sequence: (T) -> Int) {
     var resets = 0L; private set
     val size get() = pending.size
 
+    /** Intentional call suppression is not network loss or a sender restart. Worker-owned. */
+    fun discardPending() { pending.clear(); expected = null; gapSince = null; lastOutputNs = 0L }
+
     fun offer(packet: T, nowNs: Long): List<T> {
         val seq = sequence(packet) and 0xffff
         val next = expected

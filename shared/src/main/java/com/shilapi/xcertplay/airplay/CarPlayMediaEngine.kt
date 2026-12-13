@@ -20,6 +20,7 @@ data class AudioStreamId(val type: Int, val audioType: String)
 
 /** Rendering seam for the decrypted CarPlay media streams. */
 interface MediaSink {
+    fun requestNavigationRedundancy(): Boolean = false
     fun onVideoCodec(type: Int, codec: VideoCodec) {}
     fun onVideoConfig(type: Int, codecData: ByteArray) {}
     fun onVideoFrame(type: Int, naluBytes: ByteArray) {}
@@ -37,6 +38,7 @@ interface MediaSink {
     fun onIapMessage(bytes: ByteArray) {}
     /** The iPhone asked the car to duck its other audio for a navigation prompt (true), or to restore it. */
     fun onAudioDuck(ducked: Boolean) {}
+    fun onPhoneCallFrame(frame: com.shilapi.xcertplay.iap2.wire.Iap2Frame) {}
 }
 
 /**
@@ -174,6 +176,8 @@ class CarPlayMediaEngine(
         return port
     }
 
+    @Volatile private var redDisabled = false
+
     override fun onAudio(session: AirPlaySession, type: Int, stream: Map<String, Any?>): Map<String, Any?>? {
         val audioType = stream["audioType"]?.toString()?.lowercase() ?: "default"
         // Concurrent streams may share a type (e.g. music, guidance and Siri can all arrive as
@@ -218,7 +222,13 @@ class CarPlayMediaEngine(
         if (capture != null) audioCaptures[streamKey] = capture
         val clockProbe = RtpClockProbe()
         val microphoneStart = microphone?.let { config -> MicrophoneStart { sink.onMicrophoneStarted(streamId, config) } }
+        val useRed = type == 101 && audioType == "default" && format.codec == AudioCodecKind.OPUS &&
+            stream["supportsRTPPacketRedundancy"] == true && sink.requestNavigationRedundancy() && !redDisabled
         val audio = AudioStream(key, type, session::logDebug)
+        if (useRed) audio.navigationRed = NavigationRed(format.rtpClockRate) {
+            redDisabled = true
+            Log.w(TAG, "Audio: disable RED for following navigation streams")
+        }
         val (dataPort, controlPort) = audio.listen(
             object : AudioStream.Listener {
                 override fun onStarted(firstSample: Int) {
@@ -268,12 +278,18 @@ class CarPlayMediaEngine(
                 }
             }
         }
-        return linkedMapOf(
+        val audioResponse = linkedMapOf<String, Any?>(
             "type" to type,
             "dataPort" to dataPort,
             "controlPort" to controlPort,
             "streamConnectionID" to unsignedPlistInteger(connectionId ?: 0L),
         )
+        if (useRed) {
+            audioResponse["redundantAudio"] = 1
+            audioResponse["supportsRTPPacketRedundancy"] = true
+            Log.i(TAG, "Audio: type=101 requested redundantAudio=1")
+        }
+        return audioResponse
     }
 
     override fun onBufferedAudio(session: AirPlaySession, stream: Map<String, Any?>): Map<String, Any?>? {
@@ -532,21 +548,31 @@ class CarPlayMediaEngine(
         val tornDown = streams.keys.filter { it.session === session && it.type == type }
         tornDown.forEach { key ->
             val streamId = AudioStreamId(key.type, key.audioType)
+            // Fence UDP callbacks before stopping capture: a slow recorder startup must not
+            // finish after teardown and leave an uplink sending to the previous iPhone port.
+            val retired = if (key.type != BufferedAudioStream.STREAM_TYPE) streams.remove(key) else null
+            retired?.close()
             if (pendingMicrophone.remove(key) != null) sink.onMicrophoneStopped(streamId)
             audioMeta.remove(key)
             audioCaptures.remove(key)?.close()
             // BufferedAudioStream owns serialized sink cleanup; stopping it first from here
             // could interleave with its in-flight delivery and recreate a stale renderer.
             if (key.type != BufferedAudioStream.STREAM_TYPE) sink.onAudioStopped(streamId)
-            streams.remove(key)?.close()
+            if (retired == null) streams.remove(key)?.close()
         }
         if (isScreenStreamType(type)) sink.onScreenStreamActive(type, false)
     }
 
     override fun onAudioDuck(session: AirPlaySession, ducked: Boolean) {
-        if (ducked) duckingSession.set(session) else duckingSession.compareAndSet(session, null)
-        sink.onAudioDuck(ducked)
+        if (ducked) {
+            duckingSession.set(session)
+            sink.onAudioDuck(true)
+        } else if (duckingSession.compareAndSet(session, null)) {
+            sink.onAudioDuck(false)
+        }
     }
+
+    override fun onPhoneCallFrame(frame: com.shilapi.xcertplay.iap2.wire.Iap2Frame) = sink.onPhoneCallFrame(frame)
 
     override fun onSessionClosed(session: AirPlaySession) {
         // A phone that disconnects during a prompt never sends unduckAudio.

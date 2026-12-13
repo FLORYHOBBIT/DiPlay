@@ -4,6 +4,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AudioPacketReorderTest {
+    @Test fun intentionalCallPauseDiscardsOldPacketsWithoutInventingNetworkLoss() {
+        val q = order()
+        q.offer(10, 0); q.offer(12, 1)
+        assertEquals(1, q.size)
+        q.discardPending()
+        assertTrue(q.drain(AudioPacketReorder.MAX_WAIT_NS + 2).isEmpty())
+        assertEquals(listOf(2000), q.offer(2000, AudioPacketReorder.MAX_WAIT_NS + 3))
+        assertEquals(0L, q.missing)
+        assertEquals(0L, q.resets)
+    }
+
     private fun order() = AudioPacketReorder<Int> { it }
     @Test fun continuousPacketsHaveNoExtraDelay() {
         val q = order()

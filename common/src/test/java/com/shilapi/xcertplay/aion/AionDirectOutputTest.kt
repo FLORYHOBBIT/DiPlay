@@ -49,6 +49,48 @@ class AionDirectOutputTest {
         }).use { test() }
     }
 
+    @Test fun readyRadioConnectsTheBondedPhoneBeforeAclAndCoalescesBoot() = edition {
+        val address = "00:11:22:33:44:55"
+        val adapter = BluetoothAdapter.getDefaultAdapter()
+        val device = adapter.getRemoteDevice(address)
+        shadowOf(adapter).setState(BluetoothAdapter.STATE_ON)
+        shadowOf(adapter).setBondedDevices(setOf(device))
+        DiPlayPreferences.savePhone(context, address, "iPhone")
+        val prefs = BluetoothPolicyService.preferences(context)
+        prefs.edit().putString(BluetoothPolicyService.ADDRESS, address)
+            .putBoolean(BluetoothPolicyService.AUTO_DIPLAY, true).commit()
+        val receiver = AionBluetoothReceiver()
+        receiver.onReceive(context, Intent(BluetoothAdapter.ACTION_STATE_CHANGED)
+            .putExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.STATE_ON))
+        assertEquals(CarPlayHostActivity::class.java.name, shadowOf(context).nextStartedActivity.component?.className)
+        assertEquals("radio", prefs.getString("startup_trigger", null))
+        receiver.onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+        receiver.onReceive(context, Intent(BluetoothDevice.ACTION_ACL_CONNECTED).putExtra(BluetoothDevice.EXTRA_DEVICE, device))
+        assertNull(shadowOf(context).nextStartedActivity)
+    }
+
+    @Test fun bootRequiresEnabledAutoStartAndMatchingBondAndNeverLaunchesOnPackageUpdate() = edition {
+        val address = "00:11:22:33:44:55"
+        val adapter = BluetoothAdapter.getDefaultAdapter()
+        shadowOf(adapter).setState(BluetoothAdapter.STATE_ON)
+        DiPlayPreferences.savePhone(context, address, "iPhone")
+        val prefs = BluetoothPolicyService.preferences(context)
+        prefs.edit().putString(BluetoothPolicyService.ADDRESS, address)
+            .putBoolean(BluetoothPolicyService.AUTO_DIPLAY, true).commit()
+        val receiver = AionBluetoothReceiver()
+        receiver.onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+        assertNull(shadowOf(context).nextStartedActivity)
+        shadowOf(adapter).setBondedDevices(setOf(adapter.getRemoteDevice(address)))
+        prefs.edit().putBoolean(BluetoothPolicyService.AUTO_DIPLAY, false).commit()
+        receiver.onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+        assertNull(shadowOf(context).nextStartedActivity)
+        prefs.edit().putBoolean(BluetoothPolicyService.AUTO_DIPLAY, true).commit()
+        receiver.onReceive(context, Intent(Intent.ACTION_MY_PACKAGE_REPLACED))
+        assertNull(shadowOf(context).nextStartedActivity)
+        receiver.onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+        assertNotNull(shadowOf(context).nextStartedActivity)
+    }
+
     @Test fun coldBluetoothReceiverStartsTheCarPlayHostWithoutAnAudioPolicyService() = edition {
         val address = "00:11:22:33:44:55"
         DiPlayPreferences.savePhone(context, address, "iPhone")

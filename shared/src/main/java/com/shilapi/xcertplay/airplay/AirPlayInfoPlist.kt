@@ -144,10 +144,12 @@ object AirPlayInfoPlist {
         val has44 = 44_100 in entertainmentRates
         val has48 = 48_000 in entertainmentRates
         val pcmVoice = 0x3fc
-        val pcm = pcmVoice or (if (has44) 0xc00 else 0) or (if (has48) 0xc000 else 0)
+        // Keep the original voice/navigation/microphone offer independent of the music mixer.
+        val pcm = pcmVoice or 0xc000
+        val musicPcm = pcmVoice or (if (has44) 0xc00 else 0) or (if (has48) 0xc000 else 0)
         // PCM 8 kHz and 16 kHz, mono and stereo.
         val speech = if (speechWithout8And16Khz) pcm and 0x3c.inv() else pcm
-        val pcmMono = 0x154 or (if (has44) 0x400 else 0) or (if (has48) 0x4000 else 0)
+        val pcmMono = 0x154 or 0x4000
         val opus = 0x70000000
         val aacLc = (if (has44) 0x400000 else 0) or (if (has48) 0x800000 else 0)
         // Calls at their own rate: PCM mono at the vocoder rates (8, 16, 24, 32 kHz), no Opus and no 44.1/48 kHz.
@@ -165,7 +167,7 @@ object AirPlayInfoPlist {
             format(101, "compatibility", pcm),
             format(100, "default", speech or opus, wirelessInput),
             format(100, "alert", speech or opus),
-            format(100, "media", pcm),
+            format(100, "media", musicPcm),
             format(100, "telephony", telephonyOutput, telephonyInput),
             format(100, "speechRecognition", pcmMono or opus, wirelessInput),
             format(101, "default", speech or opus),

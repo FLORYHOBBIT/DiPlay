@@ -1739,6 +1739,12 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
                 card.addView(button(getString(R.string.aion_bluetooth_open), false) {
                     startActivity(Intent(this, com.shilapi.xcertplay.aion.BluetoothMediaActivity::class.java))
                 }, matchButton(SETTINGS_BLOCK_GAP_DP, 60))
+                toggle(card, getString(R.string.settings_aion_auto_phone_disconnect),
+                    getString(R.string.settings_aion_auto_phone_disconnect_description),
+                    com.shilapi.xcertplay.aion.BluetoothPolicyService.autoPhoneEnabled(this),
+                    AionIntegration.supported() && com.shilapi.xcertplay.aion.BluetoothPolicyService.hasSelectedPhone(this)) {
+                    com.shilapi.xcertplay.aion.BluetoothPolicyService.setAutoPhoneEnabled(this, it)
+                }
             }
             filteredSection(content, SettingsSection.AION_MUSIC, getString(R.string.aion_music)) { card ->
                 val music = com.shilapi.xcertplay.aion.AionInstrumentMusic.prefs(this)
@@ -2169,6 +2175,30 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
             // The AION edition hides the Advanced category, so the buffered music toggle lives here
             // instead of Advanced media, next to the music buffers it complements.
             if (AionIntegration.enabled(this)) {
+                toggle(card, getString(R.string.settings_aion_call_echo_cancellation),
+                    getString(R.string.settings_aion_call_echo_cancellation_description),
+                    AirPlayPersistence.loadCallEchoCancellation(this)) {
+                    AirPlayPersistence.saveCallEchoCancellation(this, it)
+                    markReconnectNeeded()
+                }
+                val musicDuckTitle = getString(R.string.settings_aion_navigation_music)
+                val musicDuck = overlaySliderRow(musicDuckTitle, (0..100).toList(),
+                    AirPlayPersistence.loadNavigationMusicPercent(this)) {
+                    getString(R.string.settings_aion_navigation_music_value, it)
+                }
+                musicDuck.onSave = { percent ->
+                    AirPlayPersistence.saveNavigationMusicPercent(this, percent)
+                    CarPlayBackgroundSession.snapshot()?.sink?.setNavigationMusicPercent(percent)
+                    musicDuck.slider.contentDescription = musicDuckTitle + ": " +
+                        getString(R.string.settings_aion_navigation_music_value, percent)
+                }
+                musicDuck.slider.contentDescription = musicDuckTitle + ": " +
+                    getString(R.string.settings_aion_navigation_music_value,
+                        AirPlayPersistence.loadNavigationMusicPercent(this))
+                card.addView(musicDuck)
+                card.addView(label(getString(R.string.settings_aion_navigation_music_description), 14, MUTED).apply {
+                    setPadding(0, dp(SETTINGS_BLOCK_GAP_DP), 0, 0)
+                })
                 toggle(card, getString(R.string.main_buffered_audio), getString(R.string.main_buffered_audio_description),
                     AirPlayPersistence.loadMainBufferedAudio(this)) {
                     AirPlayPersistence.saveMainBufferedAudio(this, it)
@@ -6863,7 +6893,11 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
             val lp = child.layoutParams as? LinearLayout.LayoutParams ?: continue
             when {
                 child is Button -> {
-                    lp.height = dp(CONTROL_HEIGHT_DP); lp.topMargin = 0
+                    // Keep the common minimum, but let AION choice labels wrap at large font sizes.
+                    child.minHeight = dp(CONTROL_HEIGHT_DP)
+                    lp.height = if (AionIntegration.enabled(this)) ViewGroup.LayoutParams.WRAP_CONTENT
+                        else dp(CONTROL_HEIGHT_DP)
+                    lp.topMargin = 0
                     lp.bottomMargin = dp(if (isNote(next)) NOTE_ATTACH_GAP_DP else CONTROL_GAP_DP)
                 }
                 // Toggle rows carried their own vertical padding, which doubled the gap after a button.

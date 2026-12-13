@@ -96,6 +96,22 @@ class AudioFocusAutoYieldTest {
         assertTrue(volumes(second).isEmpty())
     }
 
+    @Test fun vehicleSessionFocusIsRelayedWithoutCreatingACompetingRendererRequest() {
+        val coordinator = AudioFocusCoordinator(context, true, externalFocusOnly = true).also { coordinators += it }
+        val media = track(); val phone = track()
+        coordinator.acquire(media, AudioChannel.MEDIA, attributes)
+        coordinator.acquire(phone, AudioChannel.PHONE, attributes)
+        assertNull(shadowOf(manager).lastAudioFocusRequest)
+        coordinator.onExternalFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        assertEquals(listOf(0f), volumes(media))
+        assertTrue(volumes(phone).isEmpty())
+        coordinator.onExternalFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+        assertEquals(listOf(0f, 1f), volumes(media))
+        coordinator.close()
+        coordinator.onExternalFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        assertEquals(listOf(0f, 1f), volumes(media))
+    }
+
     @Test fun lastTrackReleaseClearsLossAndRejectsOldRequestCallbacks() {
         val coordinator = coordinator()
         val first = track(); val second = track()

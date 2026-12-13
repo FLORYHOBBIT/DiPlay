@@ -64,6 +64,8 @@ interface AirPlayMediaHandler {
     fun onSetupResponseSent(session: AirPlaySession) {}
     /** duckAudio (true) and unduckAudio (false): the iPhone marks the start and end of a navigation prompt. */
     fun onAudioDuck(session: AirPlaySession, ducked: Boolean) {}
+    /** Phone call state from the authenticated iAP2 control link, separate from audio stream lifetime. */
+    fun onPhoneCallFrame(frame: com.shilapi.xcertplay.iap2.wire.Iap2Frame) {}
 }
 
 /**

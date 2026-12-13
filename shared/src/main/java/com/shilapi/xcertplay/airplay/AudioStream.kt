@@ -48,6 +48,8 @@ class AudioStream(
     }
 
     private val closed = AtomicBoolean(false)
+    // Closing must finish an in-flight microphone-start callback before its owner stops capture.
+    private val deliveryLock = Any()
     private val receivedPackets = AtomicInteger()
     private val decryptedPackets = AtomicInteger()
     private val authenticationFailures = AtomicInteger()
@@ -56,6 +58,7 @@ class AudioStream(
     private var dataThread: Thread? = null
     private var controlThread: Thread? = null
     private var started = false
+    internal var navigationRed: NavigationRed? = null
 
     fun listen(listener: Listener): Pair<Int, Int> {
         val data = bindAnyPort()
@@ -81,7 +84,9 @@ class AudioStream(
     }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
+        synchronized(deliveryLock) {
+            if (!closed.compareAndSet(false, true)) return
+        }
         dataSocket?.close()
         controlSocket?.close()
         dataThread?.interrupt()
@@ -128,22 +133,25 @@ class AudioStream(
                     continue
                 }
 
-                val aad = wire.copyOfRange(4, RTP_HEADER_LEN)
                 val sealedEnd = wire.size - NONCE_LEN
-                val sealed = wire.copyOfRange(RTP_HEADER_LEN, sealedEnd)
                 val shortNonce = wire.copyOfRange(sealedEnd, wire.size)
                 val nonce = ByteArray(12).also { shortNonce.copyInto(it, 4) }
                 val sample = readU32Be(wire, 4)
 
+                val red = navigationRed
+                var repair: NavigationRed.Output? = null
                 val payload = try {
-                    AirPlayCrypto.chachaOpen(key, nonce, sealed, aad)
+                    if (red == null) AirPlayCrypto.chachaOpen(key, nonce,
+                        wire.copyOfRange(RTP_HEADER_LEN, sealedEnd), wire.copyOfRange(4, RTP_HEADER_LEN))
+                    else red.open(key, wire, nonce, sample).also { repair = it }.current
                 } catch (error: Exception) {
+                    red?.failed()
                     val failureNumber = authenticationFailures.incrementAndGet()
                     if (failureNumber == 1) {
                         android.util.Log.w(
                             TAG,
-                            "audio stream type=$streamType first decrypt failure " +
-                                "wire=${wire.toHexString()}",
+                            "audio stream type=$streamType first decrypt failure bytes=${wire.size} " +
+                                "pt=${wire[1].toInt() and 127} red=${red?.summary()}",
                             error,
                         )
                     }
@@ -157,8 +165,7 @@ class AudioStream(
                     android.util.Log.i(
                         TAG,
                         "audio stream type=$streamType packet=$decryptedNumber sample=$sample " +
-                            "wireBytes=${wire.size} payloadBytes=${payload.size} " +
-                            "payloadHead=${payload.copyOf(minOf(payload.size, 16)).toHexString()}",
+                            "wireBytes=${wire.size} payloadBytes=${payload.size} red=${red?.summary()}",
                     )
                 } else if (decryptedNumber % PACKET_LOG_INTERVAL == 0) {
                     android.util.Log.i(
@@ -167,15 +174,22 @@ class AudioStream(
                             "authFailures=${authenticationFailures.get()}",
                     )
                 }
-                listener.onPacket(wire, rtp, sample, null)
-                if (!started) {
-                    started = true
-                    listener.onStarted(sample)
+                synchronized(deliveryLock) {
+                    if (closed.get()) return
+                    listener.onPacket(wire, rtp, sample, null)
+                    if (!started) {
+                        started = true
+                        listener.onStarted(sample)
+                    }
+                    repair?.let { block -> block.previous?.let { listener.onRtp(it, sample - block.offset) } }
+                    listener.onRtp(rtp, sample)
                 }
-                listener.onRtp(rtp, sample)
                 stats.processed()
             }
-        } finally { stats.flush(ended = true) }
+        } finally {
+            stats.flush(ended = true)
+            navigationRed?.let { android.util.Log.i(TAG, "Audio: navigation RED ${it.summary()}") }
+        }
     }
 
     private fun runControl(socket: DatagramSocket) {
@@ -201,9 +215,6 @@ class AudioStream(
             ((source[offset + 1].toInt() and 0xff) shl 16) or
             ((source[offset + 2].toInt() and 0xff) shl 8) or
             (source[offset + 3].toInt() and 0xff)
-
-    private fun ByteArray.toHexString(): String =
-        joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
 
     private companion object {
         const val TAG = "xcertplay-usb"

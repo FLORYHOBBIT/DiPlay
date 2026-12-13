@@ -26,6 +26,10 @@ class CarPlayPlaybackStatus {
         private set
 
     val playing: Boolean get() = nowPlaying.playing
+    var explicitlyPaused = false
+        private set
+    var transitions = 0L
+        private set
 
     /** The complete new retained state when this frame changed it, otherwise null. */
     fun acceptUpdate(frame: Iap2Frame): CarPlayNowPlaying? {
@@ -44,6 +48,7 @@ class CarPlayPlaybackStatus {
             elapsedMillis = playback.updatedU32(ELAPSED, previous.elapsedMillis),
             playing = playback.updatedStatus(previous.playing),
         )
+        if (next.playing != previous.playing) transitions++
         if (next == previous) return null
         nowPlaying = next
         return next
@@ -58,6 +63,7 @@ class CarPlayPlaybackStatus {
 
     /** The session ended: nothing plays any more. */
     fun clear(): Boolean? {
+        explicitlyPaused = false
         if (!playing) return null
         nowPlaying = nowPlaying.copy(playing = false)
         return false
@@ -65,6 +71,7 @@ class CarPlayPlaybackStatus {
 
     /** Clears all retained metadata at the end of a CarPlay session. */
     fun clearAll(): CarPlayNowPlaying? {
+        explicitlyPaused = false
         if (nowPlaying == CarPlayNowPlaying()) return null
         nowPlaying = CarPlayNowPlaying()
         return nowPlaying
@@ -87,7 +94,9 @@ class CarPlayPlaybackStatus {
 
     private fun Iap2BodyReader?.updatedStatus(previous: Boolean): Boolean {
         if (this == null || !has(STATUS)) return previous
-        return runCatching { u8(STATUS) == STATUS_PLAYING }.getOrElse { previous }
+        val value = runCatching { u8(STATUS) }.getOrNull() ?: return previous
+        explicitlyPaused = value == 2
+        return value == STATUS_PLAYING
     }
 
     companion object {

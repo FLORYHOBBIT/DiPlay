@@ -103,6 +103,43 @@ class CarPlayControllerTouchQueueTest {
 
     private fun px(contact: AirPlayContact) = "${Math.round(contact.x * 800).toInt()},${Math.round(contact.y * 480).toInt()}"
 
+    @Test fun bluetoothRecoveryRequiresOneExplicitPauseAndNoNewInteraction() {
+        val rig = Rig(false)
+        try {
+            val controller = rig.controller
+            val status = controller.javaClass.getDeclaredField("playbackStatus").apply { isAccessible = true }
+                .get(controller) as com.shilapi.xcertplay.media.CarPlayPlaybackStatus
+            fun update(value: Int) {
+                status.accept(com.shilapi.xcertplay.iap2.message.Iap2Messages.buildRaw(0x5001) {
+                    group(1) { u8(0, value) }
+                })
+            }
+            assertEquals(null, controller.playingCheckpoint())
+            update(1)
+            val first = controller.playingCheckpoint()!!
+            update(0)
+            assertFalse(controller.pausedSince(first))
+            update(1)
+            val second = controller.playingCheckpoint()!!
+            update(2)
+            assertFalse(controller.pausedSince(first))
+            assertTrue(controller.pausedSince(second))
+            controller.resumeAfterBluetooth(rig.session, second) { false }
+            controller.resumeAfterBluetooth(rig.session, second) { true }
+            rig.awaitWrites(2)
+            assertEquals(2, rig.settle())
+            val plain = ControlCipher(ByteArray(32) { 2 }, ByteArray(32) { 1 })
+                .decrypt(rig.wire.bytes.toByteArray()).data
+            val reports = RtspMessage.parseMessages(plain).messages.map {
+                ((BplistCodec.decode(it.body) as Map<*, *>)["hidReport"] as ByteArray).toList()
+            }
+            assertEquals(listOf(AirPlayHid.mediaReport(CarPlayMediaButton.PLAY).toList(),
+                AirPlayHid.mediaReport(0).toList()), reports)
+            controller.sendTouch(listOf(finger(1, 0)))
+            assertFalse(controller.pausedSince(second))
+        } finally { rig.close() }
+    }
+
     @Test fun stalledSocketDoesNotQueueEveryMove() {
         val rig = Rig(stall = true)
         try {
