@@ -3,7 +3,7 @@ package com.shilapi.xcertplay.airplay
 /**
  * CarPlay's instrument-cluster screen (stream type 111).
  *
- * The iPhone lists the cluster content it offers in its /info request (`altScreenURLs`); without
+ * DiPlay declares the cluster contents it accepts in its /info request (`altScreenURLs`); without
  * an initial URL it streams a black frame. The cluster has no input. Apple Maps keeps the car
  * position inside the safe area while the map still fills the panel, so the safe area is set to
  * the part of the panel the cluster leaves uncovered.
@@ -12,7 +12,7 @@ object CarPlayClusterDisplay {
     const val MAP_URL = "maps:/car/instrumentcluster/map"
 
     /**
-     * What the dashboard shows: one of the cluster contents the iPhone lists in `altScreenURLs`.
+     * What the dashboard shows: one of the cluster contents supported by the iPhone.
      * On the tested car the iPhone glass turn card needed 0–5 kbit/s against 0.3–4 Mbit/s for the map.
      * MAP_WITH_CUSTOM_CARD asks for the map stream so DiPlay can draw a movable card on top.
      */

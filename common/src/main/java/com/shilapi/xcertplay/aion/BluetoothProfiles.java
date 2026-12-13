@@ -43,8 +43,12 @@ final class BluetoothProfiles implements AutoCloseable {
     }
     boolean disconnectMedia(BluetoothDevice device)throws Exception{
         if(closed || media==null || device==null)throw new IllegalStateException("媒体接口尚未就绪");
-        // Only A2DP sink is mutable here. Never call a telephone-profile mutator.
         try{return Boolean.TRUE.equals(media.getClass().getMethod("disconnect",BluetoothDevice.class).invoke(media,device));}
+        catch(InvocationTargetException e){Throwable cause=e.getCause();if(cause instanceof Exception)throw (Exception)cause;throw e;}
+    }
+    boolean disconnectPhone(BluetoothDevice device)throws Exception{
+        if(closed || phone==null || device==null)throw new IllegalStateException("电话接口尚未就绪");
+        try{return Boolean.TRUE.equals(phone.getClass().getMethod("disconnect",BluetoothDevice.class).invoke(phone,device));}
         catch(InvocationTargetException e){Throwable cause=e.getCause();if(cause instanceof Exception)throw (Exception)cause;throw e;}
     }
     static String label(int state){switch(state){case 0:return "未连接";case 1:return "连接中";case 2:return "已连接";case 3:return "断开中";default:return "接口等待中";}}

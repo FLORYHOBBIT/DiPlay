@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_aion_call_echo_cancellation">通话回声消除</string>
+    <string name="settings_aion_call_echo_cancellation_description">减少 CarPlay 通话时对方听到的喇叭回声，默认开启。更改后下次连接 CarPlay 时生效。</string>
+    <string name="settings_aion_navigation_music">导航播报时保留的音乐音量</string>
+    <string name="settings_aion_navigation_music_value">%1$d%%</string>
+    <string name="settings_aion_navigation_music_description" formatted="false">50% 保留平时一半的音乐音量；0% 静音，100% 不压低。调整立即生效，播报结束后恢复原来的音乐音量。</string>
+    <string name="settings_aion_auto_phone_disconnect">CarPlay 连接后自动关闭同步通话</string>
+    <string name="settings_aion_auto_phone_disconnect_description">默认关闭，确认 CarPlay 通话正常后再开启。CarPlay 连接成功后关闭所选 iPhone 的原车蓝牙通话连接，通话中不执行。停用后如需原车蓝牙电话，请在原车设置重新开启同步通话。</string>
+</resources>

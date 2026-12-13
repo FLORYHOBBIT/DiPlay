@@ -72,7 +72,6 @@ data class AirPlayConfig(
     val cluster: AirPlayDisplayConfig? = null,
     val rightHandDrive: Boolean = false,
     val port: Int = 7000,
-    val entertainmentSampleRate: Int = 48000,
     val hevc: Boolean = false,
     val disableAudioOutput: Boolean = false,
     val microphone: Boolean = false,
@@ -105,8 +104,8 @@ data class AirPlayConfig(
      * restricted the same way, because the iPhone picks one format for both directions.
      */
     val callAtCallRate: Boolean = false,
-    /** Music rates offered to the phone; hosts can match these to the current media output route. */
-    val entertainmentSampleRates: List<Int> = listOf(entertainmentSampleRate),
+    /** Music-only rates. Voice, navigation and microphone offers keep their original formats. */
+    val entertainmentSampleRates: List<Int> = listOf(48_000),
 )
 
 /** The offer, SETUP and controls must all honor the user's audio-output setting. */

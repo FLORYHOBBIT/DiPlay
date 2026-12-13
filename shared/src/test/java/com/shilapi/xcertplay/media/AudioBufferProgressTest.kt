@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AudioBufferProgressTest {
+    @Test fun flushedGuidanceStartsItsBufferAccountingAtTheNewPlaybackHead() {
+        val buffer = AudioBufferProgress(4)
+        buffer.written(8000)
+        assertEquals(4000, buffer.queuedBytes(1000))
+        buffer.resetAfterFlush()
+        buffer.written(1200)
+        assertEquals(1200, buffer.queuedBytes(0))
+        assertEquals(800, buffer.queuedBytes(100))
+    }
+
     @Test fun musicRebuffersOnlyAfterHardwareAndIncomingQueuesDrain() {
         val buffer = AudioBufferProgress(4)
         buffer.written(4000)

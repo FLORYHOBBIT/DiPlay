@@ -5153,15 +5153,11 @@ open class CarPlayHostActivity : ComponentActivity() {
         appendLog(effectiveSummary)
         val carBluetoothAudio = AirPlayPersistence.loadCarBluetoothAudio(this)
         if (carBluetoothAudio) logCarBluetoothAudio()
-        // Query STREAM_MUSIC, not PROPERTY_OUTPUT_SAMPLE_RATE: on some cars the primary
-        // low-latency output and the actual music mixer run at different rates.
-        val nativeMediaRate = runCatching {
-            android.media.AudioTrack.getNativeOutputSampleRate(android.media.AudioManager.STREAM_MUSIC)
-        }.onFailure { appendLog("Audio: native music rate query failed=${it.javaClass.simpleName}") }.getOrNull()
-        val mediaRates = com.shilapi.xcertplay.airplay.EntertainmentAudioCapabilities
-            .sampleRatesForNativeOutput(nativeMediaRate)
-        appendLog("Audio: automatic music rate native=$nativeMediaRate offered=${mediaRates.joinToString(",")} " +
-            "source=STREAM_MUSIC fallback=${nativeMediaRate !in mediaRates}")
+        val musicProbe = if (AionIntegration.enabled(this) && AionIntegration.supported()) {
+            AionMusicOutputProbe.readBounded(AirPlayPersistence.loadMediaAudioChannel(this), !carBluetoothAudio)
+                .also { appendLog(it.summary()) }
+        } else null
+        val mediaRates = musicProbe?.sampleRates ?: listOf(48_000)
         return AirPlayConfig(
             deviceName = "DiPlay",
             deviceId = DiPlayBootstrap.deviceId(airPlayIdentity),
@@ -5393,6 +5389,8 @@ open class CarPlayHostActivity : ComponentActivity() {
             // AION's Android 8.1 AudioTrack clock is firmware-owned; avoid audible pitch/speed shifts.
             mediaClockTrimEnabled = !AionIntegration.enabled(this),
             mediaPacketReorderEnabled = AionIntegration.enabled(this),
+            vehicleAudioPriorityEnabled = AionIntegration.enabled(this) && AionIntegration.supported(),
+            onVehicleAudioUsageChanged = CarPlayMediaKeys::onVehicleAudioUsageChanged,
             onAudioDiagnostic = { message ->
                 if (message.startsWith("Microphone: ")) {
                     AsyncDiagnosticLog.append(diagnosticLog, message)
@@ -5401,6 +5399,8 @@ open class CarPlayHostActivity : ComponentActivity() {
                 }
             },
             onMediaAudioChanged = CarPlayMediaKeys::onMediaAudioChanged,
+            // This AION's public VOICE_COMMUNICATION capture has no platform AEC; its HFP
+            // path handles echo separately. Cancel only DiPlay's own CarPlay downlink here.
             callEchoCancellation = AirPlayPersistence.loadCallEchoCancellation(this),
             callVoiceFilter = AirPlayPersistence.loadCallVoiceFilter(this),
             callSpeakerphone = { AirPlayPersistence.loadCallSpeakerphone(this) },
@@ -5410,7 +5410,10 @@ open class CarPlayHostActivity : ComponentActivity() {
             vendorLowLatencyDecoder = AirPlayPersistence.loadLowLatencyDecoder(this),
             mtkDecoderTuningEnabled = AirPlayPersistence.loadMtkDecoderTuning(this),
             navigationPromptAudioFocus = AirPlayPersistence.loadNavigationPromptAudioFocus(this),
-        )
+        ).also {
+            if (AionIntegration.enabled(this))
+                it.setNavigationMusicPercent(AirPlayPersistence.loadNavigationMusicPercent(this))
+        }
     }
 
     private fun createMediaEngine(sink: AndroidMediaSink): CarPlayMediaEngine =
@@ -5473,6 +5476,8 @@ open class CarPlayHostActivity : ComponentActivity() {
                     if (AionIntegration.enabled(this@CarPlayHostActivity))
                         com.shilapi.xcertplay.aion.AionStartupTrace.firstFrame(this@CarPlayHostActivity)
                     if (firstFrame) appendLog("Main video first frame rendered; cluster output may start")
+                    if (firstFrame && AionIntegration.enabled(this@CarPlayHostActivity))
+                        com.shilapi.xcertplay.aion.AionBluetoothReceiver.resume(this@CarPlayHostActivity)
                     ensureClusterPresentation()
                     if (!firstFrame) return@runOnUiThread
                     mainHandler.postDelayed({
@@ -5801,7 +5806,7 @@ open class CarPlayHostActivity : ComponentActivity() {
         controller = next
         resetSidePanel() // a new session starts without the side panel
         updateClusterMapShown()
-        CarPlayMediaKeys.attach(this, next)
+        CarPlayMediaKeys.attach(this, next, renderer)
         if (!AionIntegration.enabled(this) && airPlayConfig.videoInCar) CarPlayVideo.attach(this, next)
         val display = CarPlaySessionDisplay(
             airPlayConfig.main.widthPixels, airPlayConfig.main.heightPixels,

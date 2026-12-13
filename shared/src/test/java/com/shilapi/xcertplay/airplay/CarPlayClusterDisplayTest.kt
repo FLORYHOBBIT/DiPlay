@@ -1,6 +1,7 @@
 package com.shilapi.xcertplay.airplay
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -30,6 +31,7 @@ class CarPlayClusterDisplayTest {
         assertEquals("maps:/car/instrumentcluster/map", alt["initialURL"])
         assertEquals(292, alt["widthPhysical"])
         assertEquals(110, alt["heightPhysical"])
+        assertNull((displays[0] as Map<*, *>)["altScreenURLs"])
 
         val view = (alt["viewAreas"] as List<*>).single() as Map<*, *>
         assertEquals(1600, view["widthPixels"])

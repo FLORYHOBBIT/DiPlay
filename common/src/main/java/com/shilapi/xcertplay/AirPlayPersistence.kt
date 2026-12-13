@@ -791,12 +791,22 @@ object AirPlayPersistence {
         }
     }
 
-    /** DiPlay's own experimental echo canceller on CarPlay call audio; opt-in, applies at reconnect. */
+    /** Call echo cancellation; AION defaults on, other editions opt in. Applies at reconnect. */
     fun loadCallEchoCancellation(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_CALL_ECHO_CANCELLATION, false)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_CALL_ECHO_CANCELLATION, AionIntegration.enabled(context))
 
     fun saveCallEchoCancellation(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_CALL_ECHO_CANCELLATION, enabled).apply()
+    }
+
+    fun loadNavigationMusicPercent(context: Context): Int =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt("navigation_music_percent", 50).coerceIn(0, 100)
+
+    fun saveNavigationMusicPercent(context: Context, percent: Int) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putInt("navigation_music_percent", percent.coerceIn(0, 100)).apply()
     }
 
     /** Experimental bass cut on CarPlay call audio; opt-in, applies at reconnect. */

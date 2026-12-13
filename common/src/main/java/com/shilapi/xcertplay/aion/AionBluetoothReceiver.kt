@@ -8,33 +8,44 @@ import android.content.Intent
 import android.os.SystemClock
 import com.shilapi.xcertplay.AionIntegration
 
-/** The protected ACL broadcast is the entry point, including when the application process is dead. */
+/** Boot and adapter readiness can precede the factory phone connection by many seconds. */
 class AionBluetoothReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (!AionIntegration.enabled(context) || !AionIntegration.supported()) return
-        when (intent.action) {
+        val prefs = BluetoothPolicyService.preferences(context)
+        val selected = prefs.getString(BluetoothPolicyService.ADDRESS, null)
+        val trigger = when (intent.action) {
             BluetoothDevice.ACTION_ACL_CONNECTED -> {
                 @Suppress("DEPRECATION")
                 val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
-                val prefs = BluetoothPolicyService.preferences(context)
-                if (!device.address.equals(prefs.getString(BluetoothPolicyService.ADDRESS, null), ignoreCase = true)) return
-                // Media policy must run even when CarPlay auto-start is off or this ACL is a duplicate.
-                resume(context)
-                if (!prefs.getBoolean(BluetoothPolicyService.AUTO_DIPLAY, false)) return
-                val now = SystemClock.elapsedRealtime()
-                // elapsedRealtime restarts at boot. A value saved on the previous drive must not
-                // suppress the first ACL event of this boot; deduplicate only in this process.
-                val last = lastLaunch
-                if (last != null && last.app === context.applicationContext && last.address.equals(device.address, ignoreCase = true) &&
-                    now >= last.elapsed && now - last.elapsed < 15_000) return
-                if (AionIntegration.startCarPlay(context, device.address)) {
-                    lastLaunch = Launch(context.applicationContext, device.address, now)
-                    prefs.edit().putLong("direct_start_elapsed", now)
-                        .putString(BluetoothPolicyService.LAUNCH_STATUS, "蓝牙连接已直接请求启动 CarPlay，显示结果待核验").apply()
-                }
+                if (!device.address.equals(selected, ignoreCase = true)) return
+                "acl"
             }
-            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED,
-            BluetoothAdapter.ACTION_STATE_CHANGED -> resume(context)
+            Intent.ACTION_BOOT_COMPLETED -> "boot"
+            BluetoothAdapter.ACTION_STATE_CHANGED ->
+                if (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1) == BluetoothAdapter.STATE_ON) "radio" else null
+            Intent.ACTION_MY_PACKAGE_REPLACED -> null
+            else -> return
+        }
+        resume(context)
+        if (trigger == null || selected == null || !prefs.getBoolean(BluetoothPolicyService.AUTO_DIPLAY, false)) return
+        val now = SystemClock.elapsedRealtime()
+        val last = lastLaunch
+        if (last != null && last.app === context.applicationContext && last.address.equals(selected, true) &&
+            now - last.elapsed in 0L until 15_000L) return
+        if (trigger != "acl") {
+            // Bond records sometimes arrive after STATE_ON. Leave ACL fallback armed in that case.
+            val paired = runCatching {
+                val adapter = BluetoothAdapter.getDefaultAdapter()
+                adapter != null && adapter.isEnabled && adapter.bondedDevices.any { it.address.equals(selected, true) }
+            }.getOrDefault(false)
+            if (!paired) return
+        }
+        if (AionIntegration.startCarPlay(context, selected)) {
+            lastLaunch = Launch(context.applicationContext, selected, now)
+            android.util.Log.i("AionStartup", "trigger=$trigger uptimeMs=$now")
+            prefs.edit().putLong("direct_start_elapsed", now).putString("startup_trigger", trigger)
+                .putString(BluetoothPolicyService.LAUNCH_STATUS, "已请求连接所选 iPhone，等待 CarPlay 首帧").apply()
         }
     }
 

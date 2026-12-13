@@ -46,6 +46,8 @@ internal class MicrophoneUplink(
     private val noAudioRestartMillis: Long = NO_AUDIO_RESTART_MILLIS,
     /** Read for a report window that recorded no sound; see [silenceDetail]. */
     private val audioManager: AudioManager? = null,
+    /** AION firmware can return eight interleaved channels after a mono request. */
+    private val adaptCaptureChannels: Boolean = false,
 ) : Closeable {
     private val running = AtomicBoolean(false)
     private val stats = MicrophoneCaptureStats(config, report = { message ->
@@ -280,7 +282,17 @@ internal class MicrophoneUplink(
     private fun capture(recorder: AudioRecord, socket: DatagramSocket) {
         runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
         val frame = ByteArray(config.frameBytes)
-        val readBuffer = ByteArray(maxOf(frame.size, MIN_READ_BYTES))
+        val actualChannels = if (adaptCaptureChannels) runCatching { recorder.channelCount }.getOrDefault(-1) else config.channels
+        val actualRate = if (adaptCaptureChannels) runCatching { recorder.sampleRate }.getOrDefault(-1) else config.sampleRate
+        // Field capture on this AION firmware: channel 0 carries speech, channel 1 a constant
+        // level and channels 2..7 silence. Averaging all eight both attenuates speech and adds DC.
+        val speechChannel = if (adaptCaptureChannels && config.audioType == "telephony" && actualChannels == 8 &&
+            routeType(recorder) == android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC) 0 else null
+        val downmix = if (adaptCaptureChannels && config.channels == 1 && actualChannels in 2..8) {
+            MicrophonePcmDownmix(actualChannels, speechChannel)
+        } else null
+        val readBuffer = ByteArray(maxOf(frame.size, MIN_READ_BYTES) * (downmix?.sourceChannels ?: 1))
+        val converted = downmix?.let { ByteArray(readBuffer.size) }
         val counters = MicrophoneCounters()
         val routeInfo = { routeType(recorder) }
         val ownSession = recorder.audioSessionId
@@ -292,12 +304,27 @@ internal class MicrophoneUplink(
         var readRestarts = 0
         var noAudioRestarts = 0
         var lastAudioNs = System.nanoTime()
+        var nextChannelReportNs = lastAudioNs + 5_000_000_000L
+        fun reportChannels() {
+            val levels = downmix?.levelsAndReset() ?: return
+            val message = "Microphone: channel levels type=${config.audioType} $levels"
+            Log.i(TAG, message)
+            runCatching { onDiagnostic(message) }
+        }
         try {
+            if (adaptCaptureChannels) {
+                val message = "Microphone: capture format type=${config.audioType} requestedRate=${config.sampleRate} " +
+                    "actualRate=$actualRate requestedChannels=${config.channels} actualChannels=$actualChannels " +
+                    "downmix=${downmix != null} selectedChannel=${speechChannel ?: "average"}"
+                Log.i(TAG, message)
+                runCatching { onDiagnostic(message) }
+                check(actualRate == config.sampleRate &&
+                    (actualChannels == config.channels || downmix != null)) { "Unsupported capture format" }
+            }
             while (running.get()) {
                 stats.reading()
                 val count = recorder.read(readBuffer, 0, readBuffer.size, AudioRecord.READ_BLOCKING)
                 stats.read(count)
-                if (count > 0) clock?.read(recorder, count / 2)
                 if (count < 0) {
                     if (running.get()) {
                         Log.e(TAG, "microphone read failed code=$count")
@@ -310,6 +337,8 @@ internal class MicrophoneUplink(
                         readRestarts < MAX_READ_RESTARTS && restartRecording(recorder)
                     ) {
                         readRestarts++
+                        downmix?.discardPartial()
+                        filled = 0
                         stats.restarted(readRestarts, "read-error", routeType(recorder))
                         continue
                     }
@@ -327,6 +356,8 @@ internal class MicrophoneUplink(
                         noAudioRestarts++
                         lastAudioNs = now
                         if (restartRecording(recorder)) {
+                            downmix?.discardPartial()
+                            filled = 0
                             stats.restarted(noAudioRestarts, "no-audio", routeType(recorder))
                         } else {
                             stats.failure(MicrophoneFailureStage.RECORDING, code = recorder.recordingState)
@@ -337,10 +368,13 @@ internal class MicrophoneUplink(
                     continue
                 }
                 lastAudioNs = System.nanoTime()
+                val audio = converted ?: readBuffer
+                val audioCount = downmix?.convert(readBuffer, count, audio) ?: count
+                clock?.read(recorder, audioCount / 2)
                 var offset = 0
-                while (offset < count && running.get()) {
-                    val copied = minOf(frame.size - filled, count - offset)
-                    readBuffer.copyInto(frame, filled, offset, offset + copied)
+                while (offset < audioCount && running.get()) {
+                    val copied = minOf(frame.size - filled, audioCount - offset)
+                    audio.copyInto(frame, filled, offset, offset + copied)
                     filled += copied
                     offset += copied
                     if (filled == frame.size) {
@@ -367,6 +401,10 @@ internal class MicrophoneUplink(
                     }
                 }
                 stats.flush(routeType = routeInfo, silence = silence)
+                if (lastAudioNs >= nextChannelReportNs) {
+                    reportChannels()
+                    nextChannelReportNs = lastAudioNs + 5_000_000_000L
+                }
             }
         } catch (error: Exception) {
             if (running.get()) {
@@ -374,6 +412,7 @@ internal class MicrophoneUplink(
                 stats.failure(MicrophoneFailureStage.CAPTURE, error)
             }
         } finally {
+            reportChannels()
             stats.flush(ended = true, routeType = routeInfo, silence = silence)
             running.set(false)
             release()

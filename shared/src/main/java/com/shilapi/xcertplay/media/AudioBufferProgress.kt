@@ -8,6 +8,9 @@ internal class AudioBufferProgress(private val frameBytes: Int) {
 
     fun written(bytes: Int) { writtenBytes += bytes }
 
+    /** AudioTrack.flush resets its head; old navigation PCM must not be counted after a call. */
+    fun resetAfterFlush() { writtenBytes = 0; playedFrames = 0; lastHead = 0 }
+
     fun queuedBytes(rawHead: Int): Long {
         val head = rawHead.toLong() and 0xffff_ffffL
         playedFrames += (head - lastHead) and 0xffff_ffffL

@@ -60,25 +60,25 @@ class AdaptiveSettingsUiTest {
     private var activity: DiPlayActivity? = null
 
     @Test
-    @Config(sdk = [29], qualifiers = "ja-w320dp-h600dp")
-    fun japaneseSettingsDoNotEllipsizeVisibleTextOnNarrowScreens() {
-        verifySettingsDoNotEllipsizeVisibleText("アプリの言語")
+    @Config(sdk = [29], qualifiers = "en-w320dp-h600dp")
+    fun englishSettingsDoNotEllipsizeVisibleTextOnNarrowScreens() {
+        verifySettingsDoNotEllipsizeVisibleText("App language")
     }
 
     @Test
-    @Config(sdk = [29], qualifiers = "zh-rTW-w320dp-h600dp-xhdpi")
-    fun traditionalChineseSettingsFitNarrowScreensWithLargeFonts() {
+    @Config(sdk = [29], qualifiers = "zh-rCN-w320dp-h600dp-xhdpi")
+    fun simplifiedChineseSettingsFitNarrowScreensWithLargeFonts() {
         RuntimeEnvironment.setFontScale(1.3f)
         AirPlayPersistence.saveAudioFocusEnabled(context, true)
-        verifySettingsDoNotEllipsizeVisibleText("應用程式語言")
+        verifySettingsDoNotEllipsizeVisibleText("应用语言")
     }
 
     @Test
-    @Config(sdk = [29], qualifiers = "zh-rTW-w1000dp-h700dp-xhdpi")
-    fun traditionalChineseSettingsFitExpandedScreensWithLargeFonts() {
+    @Config(sdk = [29], qualifiers = "zh-rCN-w1000dp-h700dp-xhdpi")
+    fun simplifiedChineseSettingsFitExpandedScreensWithLargeFonts() {
         RuntimeEnvironment.setFontScale(1.3f)
         AirPlayPersistence.saveAudioFocusEnabled(context, true)
-        verifySettingsDoNotEllipsizeVisibleText("應用程式語言")
+        verifySettingsDoNotEllipsizeVisibleText("应用语言")
     }
 
     private fun verifySettingsDoNotEllipsizeVisibleText(languageLabel: String) {
@@ -820,7 +820,7 @@ class AdaptiveSettingsUiTest {
         }
     }
 
-    @Test @Config(sdk = [29], qualifiers = "ja-w320dp-h600dp")
+    @Test @Config(sdk = [29], qualifiers = "en-w320dp-h600dp")
     fun navigationSliderScreenshotCompactJapaneseLargeFont() = captureNavigationSlider("compact-ja", 1.3f)
 
     @Test @Config(sdk = [29], qualifiers = "en-w1000dp-h700dp")

@@ -16,18 +16,9 @@ object AppLocale {
     const val SYSTEM = "system"
     const val ENGLISH = "en"
     const val SIMPLIFIED_CHINESE = "zh"
-    const val TRADITIONAL_CHINESE = "zh-TW"
-    const val ARABIC = "ar"
-    const val RUSSIAN = "ru"
-    const val SPANISH = "es"
-    const val UKRAINIAN = "uk"
-    const val JAPANESE = "ja"
-    const val KOREAN = "ko"
 
-    const val ITALIAN = "it"
-    const val TURKISH = "tr"
 
-    val ALL = listOf(SYSTEM, ENGLISH, SIMPLIFIED_CHINESE, TRADITIONAL_CHINESE, ARABIC, RUSSIAN, SPANISH, UKRAINIAN, JAPANESE, KOREAN, ITALIAN, TURKISH)
+    val ALL = listOf(SYSTEM, ENGLISH, SIMPLIFIED_CHINESE)
 
     private const val PREFS = "diplay"
     private const val KEY_LANGUAGE = "app_language"
@@ -40,20 +31,15 @@ object AppLocale {
             val locales = context.getSystemService(LocaleManager::class.java).applicationLocales
             if (locales.isEmpty) return SYSTEM
             val selected = locales[0]
-            if (selected.language != "zh") return selected.language
-            // An explicit BCP 47 script is more specific than the region's usual script.
-            return when (selected.script) {
-                "Hant" -> TRADITIONAL_CHINESE
-                "Hans" -> SIMPLIFIED_CHINESE
-                else -> if (selected.country in setOf("TW", "HK", "MO")) {
-                    TRADITIONAL_CHINESE
-                } else {
-                    SIMPLIFIED_CHINESE
-                }
+            return when (selected.language) {
+                "en" -> ENGLISH
+                "zh" -> SIMPLIFIED_CHINESE
+                else -> SYSTEM
             }
         }
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_LANGUAGE, SYSTEM)?.takeIf { it in ALL } ?: SYSTEM
+            .getString(KEY_LANGUAGE, if (AionIntegration.enabled(context)) SIMPLIFIED_CHINESE else SYSTEM)
+            ?.takeIf { it in ALL } ?: SYSTEM
     }
 
     fun save(context: Context, language: String) {
@@ -136,30 +122,12 @@ object AppLocale {
         SYSTEM -> context.getString(R.string.language_system_default)
         ENGLISH -> "English"
         SIMPLIFIED_CHINESE -> "简体中文"
-        TRADITIONAL_CHINESE -> "繁體中文"
-        ARABIC -> "العربية"
-        RUSSIAN -> "Русский"
-        SPANISH -> "Español"
-        UKRAINIAN -> "Українська"
-        JAPANESE -> "日本語"
-        KOREAN -> "한국어"
-        ITALIAN -> "Italiano"
-        TURKISH -> "Türkçe"
         else -> language
     }
 
     private fun locale(language: String): Locale? = when (language) {
         ENGLISH -> Locale.ENGLISH
         SIMPLIFIED_CHINESE -> Locale.SIMPLIFIED_CHINESE
-        TRADITIONAL_CHINESE -> Locale.TRADITIONAL_CHINESE
-        ARABIC -> Locale("ar")
-        RUSSIAN -> Locale("ru")
-        SPANISH -> Locale("es")
-        UKRAINIAN -> Locale("uk")
-        JAPANESE -> Locale.JAPANESE
-        KOREAN -> Locale.KOREAN
-        ITALIAN -> Locale.ITALIAN
-        TURKISH -> Locale("tr")
         else -> null
     }
 }

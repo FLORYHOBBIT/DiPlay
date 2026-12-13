@@ -1,0 +1,17 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+  <string name="maphost_title">我的桌面</string>
+  <string name="maphost_smaller">缩小</string>
+  <string name="maphost_larger">放大</string>
+  <string name="maphost_stopped">DiPlay 已停止，等待恢复</string>
+  <string name="maphost_not_installed">尚未安装 DiPlay</string>
+  <string name="maphost_connecting">正在连接 %1$s</string>
+  <string name="maphost_refused">DiPlay 拒绝连接</string>
+  <string name="maphost_requesting">正在向 DiPlay 请求地图</string>
+  <string name="maphost_missing">DiPlay 未发送地图</string>
+  <string name="maphost_disabled">请在 DiPlay 中开启\"与其他桌面共享实时地图\"</string>
+  <string name="maphost_unsupported">此车机版本过旧（需要 Android 11 或更高版本）</string>
+  <string name="maphost_error">DiPlay 无法显示地图：%1$s</string>
+  <string name="maphost_live">来自 DiPlay 的实时地图。点击打开 CarPlay。</string>
+  <string name="maphost_waiting">地图已连接，等待 CarPlay</string>
+</resources>

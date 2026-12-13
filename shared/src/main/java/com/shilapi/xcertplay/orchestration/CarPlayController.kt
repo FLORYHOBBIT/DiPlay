@@ -253,6 +253,34 @@ class CarPlayController(
     @Volatile private var dashboardMapOutputVisible = false
     private val dashboardMapEpoch = AtomicInteger()
     private val playbackStatus = com.shilapi.xcertplay.media.CarPlayPlaybackStatus()
+    private val interactionRevision = java.util.concurrent.atomic.AtomicLong()
+
+    data class PlaybackCheckpoint(val input: Long, val transitions: Long)
+
+    fun playingCheckpoint(): PlaybackCheckpoint? = synchronized(playbackStatus) {
+        if (!playbackStatus.playing) null
+        else PlaybackCheckpoint(interactionRevision.get(), playbackStatus.transitions)
+    }
+
+    fun pausedSince(checkpoint: PlaybackCheckpoint): Boolean = synchronized(playbackStatus) {
+        checkpoint.input == interactionRevision.get() && playbackStatus.explicitlyPaused &&
+            playbackStatus.transitions == checkpoint.transitions + 1
+    }
+
+    /** Recheck on the HID queue so a late user command or a reconnect wins. */
+    fun resumeAfterBluetooth(session: AirPlaySession, checkpoint: PlaybackCheckpoint, allowed: () -> Boolean) {
+        if (closed) return
+        try {
+            touchExecutor.execute {
+                if (activeAirPlaySession() === session && allowed() && pausedSince(checkpoint)) {
+                    session.sendMedia(com.shilapi.xcertplay.airplay.CarPlayMediaButton.PLAY)
+                    debugLog("Audio: Bluetooth disconnect recovery sent PLAY")
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // Closing the session cancels recovery.
+        }
+    }
 
     private val albumReplayLock = Any()
     private var initialArtworkReplay: com.shilapi.xcertplay.transport.Iap2ArtworkTransfer? = null
@@ -567,6 +595,7 @@ class CarPlayController(
      * the queue, so only the newest position is sent. Presses and releases are never merged.
      */
     fun sendTouch(contacts: List<AirPlayContact>): Boolean {
+        interactionRevision.incrementAndGet()
         if (closed) return false
         val session = activeSession ?: return false
         return try {
@@ -620,6 +649,7 @@ class CarPlayController(
 
     /** Sends a CarPlay knob/touchpad movement or button state through the AirPlay HID channel. */
     fun sendKnob(state: AirPlayKnobState, momentary: Boolean = true): Boolean {
+        interactionRevision.incrementAndGet()
         if (closed) return false
         val session = activeSession ?: return false
         val token = session.mainScreenSessionToken() ?: return false
@@ -680,6 +710,7 @@ class CarPlayController(
 
     /** Opens Siri on the iPhone, as the car's voice button does in CarPlay. */
     fun requestSiri(): Boolean {
+        interactionRevision.incrementAndGet()
         if (closed) return false
         val session = activeSession ?: return false
         return try {
@@ -697,6 +728,7 @@ class CarPlayController(
     fun endCall(): Boolean = sendTelephony(TELEPHONY_DROP)
 
     private fun sendTelephony(index: Int): Boolean {
+        interactionRevision.incrementAndGet()
         if (closed) return false
         val session = activeSession ?: return false
         return try {
@@ -708,6 +740,7 @@ class CarPlayController(
     }
 
     fun sendMediaButton(index: Int): Boolean {
+        interactionRevision.incrementAndGet()
         if (closed) return false
         val session = activeSession ?: return false
         return try {
@@ -875,6 +908,10 @@ class CarPlayController(
 
     // HUD (SOME/IP) and cluster (AMap broadcast) keep separate state so one failing cannot stall the other.
     private fun onRouteFrame(frame: com.shilapi.xcertplay.iap2.wire.Iap2Frame) {
+        if (!closed && frame.messageId == com.shilapi.xcertplay.hud.CarPlayCallState.CALL_STATE_UPDATE) {
+            interactionRevision.incrementAndGet()
+            media.onPhoneCallFrame(frame)
+        }
         if (VendorFeatures.enabled(appContext)) BydNavigationOutputs.onFrame(frame)
         com.shilapi.xcertplay.glance.CarPlayGlance.onFrame(frame)
         synchronized(playbackStatus) {
